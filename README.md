@@ -1,3 +1,21 @@
+## ⚠️ Project Discontinuation Notice
+
+Development and support for this project have officially come to an end.
+
+I would like to sincerely thank everyone who has used, tested, and contributed to this project over the years. Your feedback, enthusiasm, and support have been greatly appreciated.
+
+From now on, I will be dedicating all my development efforts to **FusionBeat**, my next-generation internet radio project, built on a completely new software architecture.
+
+Existing versions will, of course, remain usable. However, no further updates, bug fixes, new features, or technical support will be provided.
+
+**This GitHub repository will be closed on December 18, 2026**
+
+If you wish to keep a copy of the source code, firmware, or documentation, please download it before then.
+
+Thank you for being part of this journey. I hope to see you again in the FusionBeat community!
+
+**Zsolt Simon**
+
 <p align="center">
 <img width="1536" height="1024" alt="Fusion_Logo_Github" src="https://github.com/user-attachments/assets/c56b0560-2c56-4ea2-963d-685382e22bc3" />
 </p>
