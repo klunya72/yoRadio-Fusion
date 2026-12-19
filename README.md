@@ -259,7 +259,7 @@ For more information, please read: [This documentation](https://github.com/Varai
 
 In the project folder you will find a directory similar to:
 
-C:\platformio\yoRadio\.pio\libdeps\yoradio-esp32s3n16r8-ili9341\ **Adafruit GFX Library** \
+C:\platformio\yoRadio\\.pio\libdeps\yoradio-esp32s3n16r8-ili9341\ **Adafruit GFX Library** \
 
 Replace the file:
 
