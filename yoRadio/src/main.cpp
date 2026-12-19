@@ -2,6 +2,8 @@
 #include "core/options.h"
 #include "core/config.h"
 #include "pluginsManager/pluginsManager.h"
+#include "plugins/backlight/backlight.h" // backlight plugin
+#include "plugins/ledstrip/ledstrip.h" // ledstrip plugin
 #include "core/telnet.h"
 #include "core/player.h"
 #include "core/display.h"
@@ -12,10 +14,17 @@
 #include "core/optionschecker.h"
 #include "core/timekeeper.h"
 #include "clock/clock_tts.h"
+#include "driver/rtc_io.h"
+
 #ifdef USE_NEXTION
 #include "displays/nextion.h"
 #endif
 #include "core/audiohandlers.h"
+#ifdef USE_DLNA //DLNA mod
+#include "network/dlna_service.h"
+extern volatile bool g_dlnaPlaylistDirty;
+#endif
+
 #if USE_OTA
 #if ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 0, 0)
 #include <NetworkUdp.h>
@@ -30,6 +39,7 @@ SPIClass  SPI2(HSPI);
 #endif
 
 extern __attribute__((weak)) void yoradio_on_setup();
+extern void backlightPluginInit();
 
 #if USE_OTA
 void setupOTA(){
@@ -69,10 +79,29 @@ void setupOTA(){
 }
 #endif
 
+#include "IRremoteESP8266/IRrecv.h"
+#include "IRremoteESP8266/IRutils.h"
+
+extern IRrecv         irrecv;
+extern decode_results irResults;
+
 void setup() {
   Serial.begin(115200);
+    EEPROM.begin(EEPROM_SIZE);
+#if IR_PIN != 255
+    irQueue = xQueueCreate(4, sizeof(IRCommand));
+    config.eepromRead(EEPROM_START_IR, config.ircodes);
+    irWakeup();
+#endif
+#ifdef USE_LEDSTRIP_PLUGIN
+  ledstripPluginInit();
+#endif
+#if (BRIGHTNESS_PIN!=255)
+  backlightPluginInit();
+#endif
   if(REAL_LEDBUILTIN!=255) pinMode(REAL_LEDBUILTIN, OUTPUT);
   if (yoradio_on_setup) yoradio_on_setup();
+  pm.init();     // pluginsManager
   pm.on_setup();
   config.init();
   clock_tts_setup();
@@ -112,12 +141,41 @@ void setup() {
 void loop() {
   timekeeper.loop1();
   telnet.loop();
+#ifdef USE_DLNA
+  // DLNA build/append után runtime playlist refresh (main contextben!)
+  static uint32_t dlnaReloadAt = 0;
+
+  if (g_dlnaPlaylistDirty) {
+    g_dlnaPlaylistDirty = false;
+    dlnaReloadAt = millis() + 150; // kis debounce/flush idő SPIFFS rename után
+  }
+
+  if (dlnaReloadAt && (int32_t)(millis() - dlnaReloadAt) >= 0) {
+    dlnaReloadAt = 0;
+
+    // újratölti a playlist/index cache-t → playlistLength() innentől már nem 0
+    config.indexDLNAPlaylist();
+
+    // WebUI/index frissítés
+    netserver.resetQueue();
+    netserver.requestOnChange(GETINDEX, 0);
+
+    // ha épp DLNA nézetben vagy, frissítsd a képernyőt is
+    if (config.getMode() == PM_WEB &&
+        config.store.playlistSource == (uint8_t)PL_SRC_DLNA) {
+      display.resetQueue();
+      display.putRequest(NEWMODE, PLAYER);
+      display.putRequest(NEWSTATION);
+    }
+  }
+#endif
   if (network.status == CONNECTED || network.status==SDREADY) {
     player.loop();
 #if USE_OTA
     ArduinoOTA.handle();
 #endif
   }
+  pm.on_loop();   // ledstrip plugin – mindig fut (screensaver is)
   loopControls();
   #ifdef NETSERVER_LOOP1
   netserver.loop();

@@ -18,12 +18,20 @@
 #include "../displays/nextion.h"
 #endif
 #include <cstddef>
+#include "driver/rtc_io.h"
 
 #if DSP_MODEL==DSP_DUMMY
 #define DUMMYDISPLAY
 #endif
 
+#ifdef USE_DLNA
+extern volatile bool g_dlnaPlaylistDirty;
+#endif
+
 Config config;
+#if IR_PIN != 255
+QueueHandle_t irQueue = nullptr;
+#endif
 
 void u8fix(char *src){
   char last = src[strlen(src)-1]; 
@@ -54,6 +62,22 @@ bool Config::_isFSempty() {
 void Config::init() {
   EEPROM.begin(EEPROM_SIZE);
   sdResumePos = 0;
+    /*----- I2C init -----*/
+#if (RTC_MODULE == DS3231) || (TS_MODEL == TS_MODEL_FT6X36) || (TS_MODEL == TS_MODEL_GT911)
+    Wire.begin(TS_SDA, TS_SCL);
+    Wire.setClock(400000);
+    Serial.println("Scanning I2S...");
+    for (uint8_t addr = 1; addr < 127; addr++) {
+        Wire.beginTransmission(addr);
+        if (Wire.endTransmission() == 0) { Serial.printf("Found: 0x%02X\n", addr); }
+    }
+#endif
+//DLNA modplus
+#ifdef USE_DLNA 
+  isBooting = true; 
+  resumeAfterModeChange = false; 
+#endif 
+//DLNA modplus
   screensaverTicks = 0;
   screensaverPlayingTicks = 0;
   newConfigMode = 0;
@@ -72,7 +96,7 @@ void Config::init() {
 #endif
   emptyFS = true;
 #if IR_PIN!=255
-    irindex=-1;
+    irBtnId = -1;
 #endif
 #if defined(SD_SPIPINS) || SD_HSPI
   #if !defined(SD_SPIPINS)
@@ -82,6 +106,21 @@ void Config::init() {
   #endif
 #endif
   eepromRead(EEPROM_START, store);
+// ---- Playlist source normalization ----
+if (store.playlistSource > PL_SRC_DLNA)
+    store.playlistSource = PL_SRC_WEB;
+
+if (store.lastPlayedSource > PL_SRC_DLNA)
+    store.lastPlayedSource = PL_SRC_WEB;
+
+#ifdef USE_DLNA
+    // Restore the playlist that actually played last. playlistSource may be
+    // changed temporarily while browsing DLNA and is therefore not authoritative.
+    store.playlistSource = store.lastPlayedSource;
+#else
+    store.playlistSource   = PL_SRC_WEB;
+    store.lastPlayedSource = PL_SRC_WEB;
+#endif
   bootInfo(); // https://github.com/e2002/yoradio/pull/149
   if (store.config_set != 4262) {
     setDefaults();
@@ -91,10 +130,21 @@ void Config::init() {
   } else {
     while (store.version != CONFIG_VERSION) _setupVersion();
   }
+#if (DSP_MODEL == DSP_GC9A01) || (DSP_MODEL == DSP_GC9A01A) || (DSP_MODEL == DSP_GC9A01_I80) || (DSP_MODEL == DSP_ST7789_76) || (DSP_MODEL == DSP_ST7789_240) || (DSP_MODEL == DSP_NV3007_142)
+  // These displays do not have enough vertical space for the Default VU layout.
+  if (store.vuLayout == 0 || store.vuLayout > 3) {
+    saveValue(&store.vuLayout, (uint8_t)2);
+  }
+#endif
   BOOTLOG("CONFIG_VERSION\t%d", store.version);
 
   store.play_mode = store.play_mode & 0b11;
+//DLNA modplus
+#ifdef USE_DLNA 
+#else
   if(store.play_mode>1) store.play_mode=PM_WEB;
+#endif
+//DLNA modplus
   _initHW();
   if (!SPIFFS.begin(true)) {
     Serial.println("##[ERROR]#\tSPIFFS Mount Failed");
@@ -103,6 +153,13 @@ void Config::init() {
   BOOTLOG("SPIFFS mounted");
   emptyFS = _isFSempty();
   if(emptyFS) BOOTLOG("SPIFFS is empty!");
+  #if IR_PIN!=255
+  // Ha van ircodes.csv a SPIFFS-en (pl. SPIFFS feltöltés után), beolvassa és törli
+  if(SPIFFS.exists(IR_CSV_PATH)) {
+    if(importIR()) Serial.println("IR codes loaded from SPIFFS ircodes.csv");
+    SPIFFS.remove(IR_CSV_PATH);
+  }
+  #endif
   loadTheme();  /* ------------------myTheme webUI upload: reloading from SPIFFS--------------*/
   ssidsCount = 0;
   #ifdef USE_SD
@@ -112,6 +169,11 @@ void Config::init() {
   #endif
   _bootDone=false;
   setTimeConf();
+//DLNA modplus
+#ifdef USE_DLNA 
+  isBooting = false;
+#endif
+//DLNA modplus
 }
 
 void Config::_setupVersion(){
@@ -141,78 +203,157 @@ void Config::_setupVersion(){
       saveValue(&store.weatherSyncInterval, (uint16_t)30); // min
     default:
       break;
+    case 12:
+      // ledstrip plugin settings – _future_reserved[2] helyén + 2 új byte
+      saveValue(&store.lsEnabled,    (uint8_t)1);
+      saveValue(&store.lsSsEnabled,  (uint8_t)1);
+      saveValue(&store.lsModel,      (uint8_t)0);
+      saveValue(&store.lsBrightness, (uint8_t)30);
+      break;
   }
   currentVersion++;
   saveValue(&store.version, currentVersion);
 }
 
-void Config::changeMode(int newmode){
-#ifdef USE_SD
-  bool pir = player.isRunning();
-  if(SDC_CS==255) return;
-  if(getMode()==PM_SDCARD) {
-    sdResumePos = player.getAudioFilePosition();
-  }
-  if(network.status==SOFT_AP || display.mode()==LOST){
-    saveValue(&store.play_mode, static_cast<uint8_t>(PM_SDCARD));
-    delay(50);
-    ESP.restart();
-  }
-  if(!sdman.ready && newmode!=PM_WEB) {
-    if(!sdman.start()){
-      Serial.println("##[ERROR]#\tSD Not Found");
-      netserver.requestOnChange(GETPLAYERMODE, 0);
-      sdman.stop();
-      return;
+void Config::toggleMode() {
+
+#ifdef USE_DLNA
+
+    // --- WEB módban vagyunk ---
+    if (getMode() == PM_WEB) {
+
+        if (store.playlistSource == PL_SRC_WEB) {
+
+            // WEB → DLNA
+            uint8_t oldSrc = store.playlistSource;
+            store.playlistSource = (uint8_t)PL_SRC_DLNA;
+
+            if (playlistLength() == 0) {
+              store.playlistSource = oldSrc;
+              changeMode(PM_SDCARD);
+              return;
+             }
+
+            saveValue(&store.playlistSource, (uint8_t)PL_SRC_DLNA, true, true);
+
+            initPlaylistMode();
+            display.resetQueue();
+            display.putRequest(NEWMODE, PLAYER);
+            display.putRequest(NEWSTATION);
+            return;
+        }
+        else {
+            // DLNA → SD
+            changeMode(PM_SDCARD);
+            return;
+        }
     }
-  }
-  if(newmode<0||newmode>MAX_PLAY_MODE){
-    store.play_mode++;
-    if(getMode() > MAX_PLAY_MODE) store.play_mode=0;
-  }else{
-    store.play_mode=(playMode_e)newmode;
-  }
-  saveValue(&store.play_mode, store.play_mode, true, true);
-  _SDplaylistFS = getMode()==PM_SDCARD?&sdman:(true?&SPIFFS:_SDplaylistFS);
-  if(getMode()==PM_SDCARD){
-    if(pir) player.sendCommand({PR_STOP, 0});
-    display.putRequest(NEWMODE, SDCHANGE);
-    #ifdef NETSERVER_LOOP1
-    while(display.mode()!=SDCHANGE)
-      delay(10);
+
+    // --- SD → WEB ---
+    store.playlistSource = PL_SRC_WEB;
+    saveValue(&store.playlistSource, (uint8_t)PL_SRC_WEB, true, true);
+    changeMode(PM_WEB);
+
+#else
+
+    // DLNA nincs → sima toggle
+    changeMode(getMode() == PM_SDCARD ? PM_WEB : PM_SDCARD);
+
+#endif
+}
+
+void Config::changeMode(int newmode) { // DLNA mod
+    // Serial.printf("Config.cpp-->changeMode() newmode: %d", newmode);
+#ifdef USE_SD
+    // Encoder dupla klikk (paraméter nélküli hívás)
+    if (newmode == -1) {
+        // DLNA nem választható encoderről
+        newmode = (getMode() == PM_SDCARD) ? PM_WEB : PM_SDCARD;
+    }
+
+    // 🔒 biztonsági ellenőrzés
+    if (newmode < 0 || newmode >= 2) { // 0 --> radio; 1 --> SD; 2 --> DLNA
+        Serial.printf("##[ERROR]# changeMode invalid newmode: %d\n", newmode);
+        return;
+    }
+
+    bool pir = player.isRunning();
+
+    if (SDC_CS == 255 && newmode == PM_SDCARD) { return; }
+
+    if (network.status == SOFT_AP || display.mode() == LOST) {
+        saveValue(&store.play_mode, (uint8_t)PM_SDCARD);
+        delay(50);
+        ESP.restart();
+    }
+
+    /* === SD only when explicitly requested === */
+    if (newmode == PM_SDCARD) {
+        if (!sdman.ready) {
+            if (!sdman.start()) {
+                Serial.println("##[ERROR]# SD Not Found");
+                netserver.requestOnChange(GETPLAYERMODE, 0);
+                return;
+            }
+        }
+    }
+
+    /* === set mode === */
+    store.play_mode = (playMode_e)newmode;
+    saveValue(&store.play_mode, (uint8_t)store.play_mode, true, true);
+
+    /* === filesystem binding === */
+    if (getMode() == PM_SDCARD) {
+        _SDplaylistFS = &sdman;
+    } else {
+        _SDplaylistFS = &SPIFFS; // WEB + DLNA
+    }
+
+    /* === SD specific actions === */
+    if (getMode() == PM_SDCARD) {
+        if (pir) { player.sendCommand({PR_STOP, 0}); }
+        display.putRequest(NEWMODE, SDCHANGE);
+        delay(50);
+    } else {
+        sdman.stop(); // WEB + DLNA → SD off
+    }
+
+    if (!_bootDone) { return; }
+
+    initPlaylistMode();
+
+    if (pir) {
+    #ifdef USE_DLNA
+        uint16_t st = (getMode() == PM_SDCARD) ? store.lastSdStation : (store.playlistSource == PL_SRC_DLNA ? store.lastDlnaStation : store.lastStation);
+        player.sendCommand({PR_PLAY, st});
+    #else
+        uint16_t st = (getMode() == PM_SDCARD) ? store.lastSdStation : store.lastStation;
+        player.sendCommand({PR_PLAY, st});
     #endif
-    delay(50);
-  }
-  if(getMode()==PM_WEB) {
-    if(network.status==SDREADY) ESP.restart();
-    sdman.stop();
-  }
-  if(!_bootDone) return;
-  initPlaylistMode();
-  if (pir) player.sendCommand({PR_PLAY, getMode()==PM_WEB?store.lastStation:store.lastSdStation});
-  netserver.resetQueue();
-  //netserver.requestOnChange(GETPLAYERMODE, 0);
-  netserver.requestOnChange(GETINDEX, 0);
-  //netserver.requestOnChange(GETMODE, 0);
- // netserver.requestOnChange(CHANGEMODE, 0);
-  display.resetQueue();
-  display.putRequest(NEWMODE, PLAYER);
-  display.putRequest(NEWSTATION);
+    }
+
+    netserver.resetQueue();
+    netserver.requestOnChange(GETINDEX, 0);
+
+    display.resetQueue();
+    display.putRequest(NEWMODE, PLAYER);
+    display.putRequest(NEWSTATION);
 #endif
 }
 
 void Config::initSDPlaylist() {
 #ifdef USE_SD
   //store.countStation = 0;
-  bool doIndex = !sdman.exists(INDEX_SD_PATH);
-  if(doIndex) sdman.indexSDPlaylist();
+  //bool doIndex = !sdman.exists(INDEX_SD_PATH);
+  //if(doIndex) sdman.indexSDPlaylist();
+  sdman.indexSDPlaylist();
   if (SDPLFS()->exists(INDEX_SD_PATH)) {
     File index = SDPLFS()->open(INDEX_SD_PATH, "r");
     //store.countStation = index.size() / 4;
-    if(doIndex){
+    //if(doIndex){
       lastStation(_randomStation());
       sdResumePos = 0;
-    }
+    //}
     index.close();
     //saveValue(&store.countStation, store.countStation, true, true);
   }
@@ -241,7 +382,7 @@ char * Config::ipToStr(IPAddress ip){
 }
 bool Config::prepareForPlaying(uint16_t stationId){
   setDspOn(1);
-  vuThreshold = 0;
+  vuRefLevel = 0;
   screensaverTicks=SCREENSAVERSTARTUPDELAY;
   screensaverPlayingTicks=SCREENSAVERSTARTUPDELAY;
   if(getMode()!=PM_SDCARD) {
@@ -264,70 +405,96 @@ bool Config::prepareForPlaying(uint16_t stationId){
     setSmartStart(0);
   return true;
 }
-void Config::configPostPlaying(uint16_t stationId){
-  if(getMode()==PM_SDCARD) {
-    sdResumePos = 0;
+void Config::configPostPlaying(uint16_t stationId){ //DLNA mod
+  if (getMode() == PM_SDCARD) {
     saveValue(&store.lastSdStation, stationId);
   }
+#ifdef USE_DLNA
+  else if (store.playlistSource == PL_SRC_DLNA) {
+    saveValue(&store.lastDlnaStation, stationId);
+  }
+#endif
+  else {
+    saveValue(&store.lastStation, stationId);
+  }
+
   if(store.smartstart!=2) setSmartStart(1);
   netserver.requestOnChange(MODE, 0);
-  //display.putRequest(NEWMODE, PLAYER);
   display.putRequest(PSTART);
 }
-void Config::initPlaylistMode(){
-  uint16_t _lastStation = 0;
-  uint16_t cs = playlistLength();
-  #ifdef USE_SD
-    if(getMode()==PM_SDCARD){
-      if(!sdman.start()){
-        store.play_mode=PM_WEB;
-        Serial.println("SD Mount Failed");
-        changeMode(PM_WEB);
-        _lastStation = store.lastStation;
-      }else{
-        if(_bootDone) Serial.println("SD Mounted"); else BOOTLOG("SD Mounted");
-          if(_bootDone) Serial.println("Waiting for SD card indexing..."); else BOOTLOG("Waiting for SD card indexing...");
-          initSDPlaylist();
-          if(_bootDone) Serial.println("done"); else BOOTLOG("done");
-          _lastStation = store.lastSdStation;
-          
-          if(_lastStation>cs && cs>0){
-            _lastStation=1;
-          }
-          if(_lastStation==0) {
-            _lastStation = _randomStation();
-          }
-      }
+
+void Config::setSDpos(uint32_t val){
+  if (getMode()==PM_SDCARD){
+    sdResumePos = 0;                 // ha kézzel állítasz pozíciót, ne legyen régi resume
+    if(!player.isRunning()){
+      config.sdResumePos = val-player.sd_min;
     }else{
-      Serial.println("done");
-      _lastStation = store.lastStation;
+      player.setAudioFilePosition(val-player.sd_min); // futó lejátszásnál seek webről
     }
-  #else //ifdef USE_SD
-    store.play_mode=PM_WEB;
-    _lastStation = store.lastStation;
-  #endif
-  if(getMode()==PM_WEB && !emptyFS) initPlaylist();
-  log_i("%d" ,_lastStation);
-  if (_lastStation == 0 && cs > 0) {
-    _lastStation = getMode()==PM_WEB?1:_randomStation();
   }
+}
+
+void Config::initPlaylistMode() {
+  uint16_t _lastStation = 0;
+
+#ifdef USE_SD
+  if (getMode() == PM_SDCARD) {
+    if (!sdman.start()) {
+      changeMode(PM_WEB);
+      return;
+    }
+    initSDPlaylist();
+    uint16_t cs = playlistLength();
+    _lastStation = store.lastSdStation;
+    if (_lastStation == 0 && cs > 0) _lastStation = _randomStation();
+  } else
+#endif
+  {
+
+#ifdef USE_DLNA
+    if (store.playlistSource == PL_SRC_DLNA) {
+
+      if (SPIFFS.exists(PLAYLIST_DLNA_PATH)) {
+        initDLNAPlaylist();
+      }
+
+      uint16_t cs = playlistLength();
+
+      // ⬇️ DLNA indexet CSAK innen vesszük
+      _lastStation = store.lastDlnaStation;
+      if (_lastStation == 0 && cs > 0) _lastStation = 1;
+
+    } else
+#endif
+    {
+      initPlaylist();
+      uint16_t cs = playlistLength();
+      _lastStation = store.lastStation;
+      if (_lastStation == 0 && cs > 0) _lastStation = 1;
+    }
+  }
+
+  // ⬇️ EGYSZER
   lastStation(_lastStation);
-  saveValue(&store.play_mode, store.play_mode, true, true);
-  _bootDone = true;
   loadStation(_lastStation);
+
+  _bootDone = true;
 }
 
 void Config::_initHW(){
   loadTheme();
   #if IR_PIN!=255
   eepromRead(EEPROM_START_IR, ircodes);
-  if(ircodes.ir_set!=4224){
+/*  if(ircodes.ir_set!=4224){
     ircodes.ir_set=4224;
     memset(ircodes.irVals, 0, sizeof(ircodes.irVals));
-  }
+  }*/
   #endif
   #if BRIGHTNESS_PIN!=255
     pinMode(BRIGHTNESS_PIN, OUTPUT);
+    // analogWrite() creates the LEDC channel; its polarity can only be set afterwards.
+    analogWrite(BRIGHTNESS_PIN, 0);
+    ledcOutputInvert(BRIGHTNESS_PIN, BRIGHTNESS_INVERTED);
     setBrightness(false);
   #endif
 }
@@ -414,6 +581,51 @@ void Config::applyThemeColor(const String& name, uint16_t color) {
 }
 
 void Config::loadTheme(){
+ if (config.store.monoTheme) {
+  theme.background = color565(0,0,0);
+  theme.meta       = color565(255,255,255);
+  theme.metabg     = color565(0,0,0);
+  theme.metafill   = color565(180,180,180);
+  theme.title1     = color565(240,240,240);
+  theme.title2     = color565(140,140,140);
+  theme.digit      = color565(240,240,240);
+  theme.div        = color565(162,162,162);
+  theme.weather    = color565(130,130,130);
+  theme.vumax      = color565(240,240,240);
+  theme.vumin      = color565(130,130,130);
+  theme.clock      = color565(240,240,240);
+  theme.clockbg    = color565(30,30,30);
+  theme.seconds    = color565(170,170,170);
+  theme.dow        = color565(255,255,255);
+  theme.date       = color565(150,150,150);
+  theme.heap       = color565(255,168,162);
+  theme.buffer     = color565(150,150,150);
+  theme.ip         = color565(150,150,150);
+  theme.vol        = color565(240,240,240);
+  theme.rssi       = color565(140,140,140);
+  theme.bitrate    = color565(255,255,255);
+  theme.volbarout  = color565(162,162,162);
+  theme.volbarin   = color565(162,162,162);
+  if (config.store.playlistMode) {
+  theme.plcurrent     = color565(255,255,255);
+  theme.plcurrentbg   = color565(10,10,10);
+  theme.plcurrentfill = color565(10,10,10);
+  theme.playlist[0]   = color565(130,130,130);
+  theme.playlist[1]   = color565(130,130,130);
+  theme.playlist[2]   = color565(130,130,130);
+  theme.playlist[3]   = color565(130,130,130);
+  theme.playlist[4]   = color565(130,130,130);
+  } else {
+  theme.plcurrent     = color565(0,0,0);
+  theme.plcurrentbg   = color565(255,255,255);
+  theme.plcurrentfill = color565(255,255,255);
+  theme.playlist[0]   = color565(255,255,255);
+  theme.playlist[1]   = color565(130,130,130);
+  theme.playlist[2]   = color565(130,130,130);
+  theme.playlist[3]   = color565(130,130,130);
+  theme.playlist[4]   = color565(130,130,130);
+  }
+ } else {
   theme.background    = color565(COLOR_BACKGROUND);
   theme.meta          = color565(COLOR_STATION_NAME);
   theme.metabg        = color565(COLOR_STATION_BG);
@@ -438,6 +650,16 @@ void Config::loadTheme(){
   theme.bitrate       = color565(COLOR_BITRATE);
   theme.volbarout     = color565(COLOR_VOLBAR_OUT);
   theme.volbarin      = color565(COLOR_VOLBAR_IN);
+  if (config.store.playlistMode) {
+  theme.plcurrent     = color565(255,255,255);
+  theme.plcurrentbg   = color565(10,10,10);
+  theme.plcurrentfill = color565(10,10,10);
+  theme.playlist[0]   = color565(130,130,130);
+  theme.playlist[1]   = color565(130,130,130);
+  theme.playlist[2]   = color565(130,130,130);
+  theme.playlist[3]   = color565(130,130,130);
+  theme.playlist[4]   = color565(130,130,130);
+  } else {
   theme.plcurrent     = color565(COLOR_PL_CURRENT);
   theme.plcurrentbg   = color565(COLOR_PL_CURRENT_BG);
   theme.plcurrentfill = color565(COLOR_PL_CURRENT_FILL);
@@ -446,7 +668,20 @@ void Config::loadTheme(){
   theme.playlist[2]   = color565(COLOR_PLAYLIST_2);
   theme.playlist[3]   = color565(COLOR_PLAYLIST_3);
   theme.playlist[4]   = color565(COLOR_PLAYLIST_4);
+  }
+
   loadThemeFromHFile();
+  if (config.store.playlistMode) {
+    theme.plcurrent     = color565(255,255,255);
+    theme.plcurrentbg   = color565(10,10,10);
+    theme.plcurrentfill = color565(10,10,10);
+    theme.playlist[0]   = color565(130,130,130);
+    theme.playlist[1]   = color565(130,130,130);
+    theme.playlist[2]   = color565(130,130,130);
+    theme.playlist[3]   = color565(130,130,130);
+    theme.playlist[4]   = color565(130,130,130);
+  }
+ }
   #include "../displays/tools/tftinverttitle.h"
 }
 
@@ -517,24 +752,25 @@ void Config::setWeatherKey(const char *val){
   display.putRequest(NEWMODE, CLEAR);
   display.putRequest(NEWMODE, PLAYER);
 }
-void Config::setSDpos(uint32_t val){
-  if (getMode()==PM_SDCARD){
-    sdResumePos = 0;
-    if(!player.isRunning()){
-      player.setResumeFilePos(val-player.sd_min);
-      player.sendCommand({PR_PLAY, config.store.lastSdStation});
-    }else{
-      player.setAudioFilePosition(val-player.sd_min);
+
+#if IR_PIN != 255
+void Config::setIrBtn(int val) {
+    irBtnId = val;
+    netserver.irRecordEnable = (irBtnId >= 0);
+    irBankId = 0;
+    netserver.irValsToWs(); // kiküldi a három mentett gombot a webszervernek
+    IRCommand ircmd;
+    if (val >= 0) {
+        ircmd.irBtnId = val;   // a gombhoz tartozó index, -1 a mentéséshez
+        ircmd.hasBtnId = true; // mentés engedélyezése
+        ircmd.irBankId = 0;    // 0, 1, 2
+        ircmd.hasBank = true;  // mentés engedélyezése
+        xQueueSend(irQueue, &ircmd, 0);
+        Serial.printf("config.cpp--> setIrBtn--> xQueueSend\n");
+    } else {
+        saveIR();
+        Serial.println("config.cpp--> setIrBtn--> val: -1 (save)");
     }
-  }
-}
-#if IR_PIN!=255
-void Config::setIrBtn(int val){
-  irindex = val;
-  netserver.irRecordEnable = (irindex >= 0);
-  irchck = 0;
-  netserver.irValsToWs();
-  if (irindex < 0) saveIR();
 }
 #endif
 void Config::resetSystem(const char *val, uint8_t clientId){
@@ -635,7 +871,7 @@ void Config::setDefaults() {
   store.flipscreen=false;
   store.invertdisplay=false;
   store.numplaylist=false;
-#if (DSP_MODEL == DSP_GC9A01) || (DSP_MODEL == DSP_GC9A01A) || (DSP_MODEL == DSP_GC9A01_I80) || (DSP_MODEL==DSP_ST7789_76) || (DSP_MODEL==DSP_ST7789_240)
+#if (DSP_MODEL == DSP_GC9A01) || (DSP_MODEL == DSP_GC9A01A) || (DSP_MODEL == DSP_GC9A01_I80) || (DSP_MODEL==DSP_ST7789_76) || (DSP_MODEL==DSP_ST7789_240) || (DSP_MODEL==DSP_NV3007_142)
   store.vuLayout = 2;   // ------ WEB UI STYLE: BoomBox-----
 #else
   store.vuLayout = 0;   // ------ WEB UI STYLE: Default-----
@@ -704,16 +940,34 @@ void Config::setDefaults() {
   store.vuHighPctStd    = VU_DEF_HIGH_PCT_STD;
   store.vuMidOn  = 1;
   store.vuPeakOn = 1;
+  store.monoTheme = 0;
   store.vuMidUserColor  = store.vuMidColor;
   store.vuPeakUserColor = store.vuPeakColor;
+  config.store.vuLabelBgColor   = 0x7BEF; // label háttér szürke
+  config.store.vuLabelTextColor = 0xFFFF; // L/R betű fehér
+  store.vuLabelHeightDef = VU_DEF_LHGT_DEF;
+  store.vuLabelHeightStr = VU_DEF_LHGT_STR;
+  store.vuLabelHeightBbx = VU_DEF_LHGT_BBX;
+  store.vuLabelHeightStd = VU_DEF_LHGT_STD;
   store.dateFormat = 1;
   store.showNameday = 0;
   store.clockFontId = 0;
-  store.ttsEnabled  = 0;
-  store.ttsInterval = 60;
+  store.metaStNameSkip = 0;
+  store.directChannelChange = 1;        // default ON
+  store.stationsListReturnTime = 5;     // default 5 sec
+  store.hours12 = 0;        // default OFF
+  store.weatherIconSet = 0;
+  store.playlistMode = 0;
+  store.stallWatchdog = 0;
+  store.blDimEnable   = 0;
+  store.blDimLevel    = 5;
+  store.blDimInterval = 60;
+  store.ttsEnabled = 1;
   store.ttsDuringPlayback = false;
-  store.clockFontMono = true;
-  store.stationLine = false;
+  store.ttsInterval = 60;
+  store.clockFontMono = false;
+  store.stationLine = true;
+  store.shortWeather = false;
   store.fliptouch=false;
   store.dbgtouch=false;
   store.dspon=true;
@@ -726,8 +980,10 @@ void Config::setDefaults() {
   strlcpy(store.weatherlon,"18.5773", 10);
   strlcpy(store.weatherkey,"", WEATHERKEY_LENGTH);
   store.grndHeight = 0;
+  store.pressureSlope_x1000 = 120;
   store._reserved = 0;
   store.lastSdStation = 0;
+  store.lastDlnaStation = 0; //DLNA mod
   store.sdsnuffle = false;
   store.volsteps = 1;
   store.encacc = 200;
@@ -762,6 +1018,13 @@ void Config::setDefaults() {
   strlcpy(store.autoStopTime, "", sizeof(store.autoStopTime)); /* ----- Auto On-Off Timer --format: empty means disabled --- */
   strlcpy(store.ttsDndStart, "", sizeof(store.ttsDndStart));
   strlcpy(store.ttsDndStop,  "", sizeof(store.ttsDndStop));
+  store.playlistSource = PL_SRC_WEB;
+  store.lastPlayedSource = PL_SRC_WEB;
+  // ledstrip defaults
+  store.lsEnabled     = 1;
+  store.lsSsEnabled   = 1;
+  store.lsModel       = 0;
+  store.lsBrightness  = 30;
   eepromWrite(EEPROM_START, store);
 }
 
@@ -780,12 +1043,75 @@ uint16_t Config::getTimezoneOffset() {
 
 void Config::setSnuffle(bool sn){
   saveValue(&store.sdsnuffle, sn);
-  if(store.sdsnuffle) player.next();
+  //if(store.sdsnuffle) player.next();
 }
 
 #if IR_PIN!=255
 void Config::saveIR(){
   eepromWrite(EEPROM_START_IR, ircodes);
+}
+
+// IR kódok exportálása CSV fájlba SPIFFS-re
+// Formátum: gombNév\tval0\tval1\tval2
+bool Config::exportIR() {
+  static const char* irNames[] = {
+    "POWER", "PLAY_STOP", "BACK", "PREV", "LIST", "NEXT",
+    "VOLUME_DOWN", "MODE", "VOLUME_UP",
+    "1", "2", "3", "4", "5", "6", "7", "8", "9", "0"
+  };
+  File file = SPIFFS.open(IR_CSV_PATH, "w");
+  if (!file) return false;
+  for (int i = 0; i < 19; i++) {
+    file.printf("%s\t%llu\t%llu\t%llu\n",
+      irNames[i],
+      ircodes.irVals[i][0],
+      ircodes.irVals[i][1],
+      ircodes.irVals[i][2]);
+  }
+  file.close();
+  return true;
+}
+
+// IR kódok importálása CSV fájlból (SPIFFS /data/ircodes.csv)
+// Formátum: gombNév\tval0\tval1\tval2
+bool Config::importIR() {
+  File file = SPIFFS.open(IR_CSV_PATH, "r");
+  if (!file) return false;
+  static const char* irNames[] = {
+    "POWER", "PLAY_STOP", "BACK", "PREV", "LIST", "NEXT",
+    "VOLUME_DOWN", "MODE", "VOLUME_UP",
+    "1", "2", "3", "4", "5", "6", "7", "8", "9", "0"
+  };
+  const int irCount = 19;
+  bool anyLoaded = false;
+  while (file.available()) {
+    String line = file.readStringUntil('\n');
+    line.trim();
+    if (line.length() == 0) continue;
+    // Parse: name\tval0\tval1\tval2
+    int t1 = line.indexOf('\t');
+    if (t1 < 0) continue;
+    String name = line.substring(0, t1);
+    int t2 = line.indexOf('\t', t1 + 1);
+    if (t2 < 0) continue;
+    int t3 = line.indexOf('\t', t2 + 1);
+    if (t3 < 0) t3 = line.length();
+    uint64_t v0 = strtoull(line.substring(t1 + 1, t2).c_str(), nullptr, 10);
+    uint64_t v1 = strtoull(line.substring(t2 + 1, t3).c_str(), nullptr, 10);
+    uint64_t v2 = (t3 < (int)line.length()) ? strtoull(line.substring(t3 + 1).c_str(), nullptr, 10) : 0;
+    for (int i = 0; i < irCount; i++) {
+      if (name == irNames[i]) {
+        ircodes.irVals[i][0] = v0;
+        ircodes.irVals[i][1] = v1;
+        ircodes.irVals[i][2] = v2;
+        anyLoaded = true;
+        break;
+      }
+    }
+  }
+  file.close();
+  if (anyLoaded) saveIR();
+  return anyLoaded;
 }
 #endif
 
@@ -814,12 +1140,23 @@ void Config::setSmartStart(uint8_t ss) {
 
 void Config::setBalance(int8_t balance) {
   saveValue(&store.balance, balance);
-  player.setBalance(store.balance);
+  player.setBalance(-store.balance);
   netserver.requestOnChange(BALANCE, 0);
 }
 
 uint8_t Config::setLastStation(uint16_t val) {
-  lastStation(val);
+  // Make "current item" persistent per mode
+  if (getMode() == PM_SDCARD) {
+    saveValue(&store.lastSdStation, val);
+    return store.lastSdStation;
+  }
+#ifdef USE_DLNA
+  if (store.playlistSource == PL_SRC_DLNA) {
+    saveValue(&store.lastDlnaStation, val);
+    return store.lastDlnaStation;
+  }
+#endif
+  saveValue(&store.lastStation, val);
   return store.lastStation;
 }
 
@@ -834,7 +1171,7 @@ uint8_t Config::setLastSSID(uint8_t val) {
 }
 
 void Config::setTitle(const char* title) {
-  vuThreshold = 0;
+  vuRefLevel = 0;
   memset(config.station.title, 0, BUFLEN);
   strlcpy(config.station.title, title, BUFLEN);
   u8fix(config.station.title);
@@ -865,6 +1202,64 @@ void Config::indexPlaylist() {
   index.close();
   playlist.close();
 }
+//DLNA mod
+#ifdef USE_DLNA
+void Config::indexDLNAPlaylist() {
+  File playlist = SPIFFS.open(PLAYLIST_DLNA_PATH, "r");
+  if (!playlist) {
+    Serial.println("[DLNA][IDX] Cannot open DLNA playlist");
+    return;
+  }
+
+  File index = SPIFFS.open(INDEX_DLNA_PATH, "w");
+  if (!index) {
+    Serial.println("[DLNA][IDX] Cannot create DLNA index");
+    playlist.close();
+    return;
+  }
+
+  static char lineBuf[512]; 
+  int sOvol = 0;
+
+  uint32_t lines = 0;
+  uint32_t ok = 0;
+
+  while (playlist.available()) {
+    uint32_t pos = playlist.position();
+
+    // readBytesUntil nem allokál, stabil
+    size_t n = playlist.readBytesUntil('\n', lineBuf, sizeof(lineBuf) - 1);
+    lineBuf[n] = 0;
+
+    // CRLF kezelés
+    if (n > 0 && lineBuf[n - 1] == '\r') lineBuf[n - 1] = 0;
+
+    // üres sor skip
+    if (lineBuf[0] == 0) {
+      lines++;
+      continue;
+    }
+
+    // FONTOS: parseCSV kapjon ÍRHATÓ buffert (lineBuf), ne String.c_str()-t
+    if (parseCSV(lineBuf, tmpBuf, tmpBuf2, sOvol)) {
+      index.write((uint8_t*)&pos, 4);
+      ok++;
+    }
+
+    lines++;
+
+    // WDT/Task starvation ellen (DLNA/WiFi közben kellhet)
+    if ((lines % 50) == 0) {
+      delay(0);   // vagy yield();
+    }
+  }
+
+  index.close();
+  playlist.close();
+
+  Serial.printf("[DLNA][IDX] DLNA playlist indexed: %lu/%lu\n", (unsigned long)ok, (unsigned long)lines);
+}
+#endif
 
 void Config::initPlaylist() {
   //store.countStation = 0;
@@ -877,6 +1272,21 @@ void Config::initPlaylist() {
     saveValue(&store.countStation, store.countStation, true, true);
   }*/
 }
+
+#ifdef USE_DLNA //DLNA mod
+void Config::initDLNAPlaylist() {
+  indexDLNAPlaylist();
+
+  if (SPIFFS.exists(INDEX_DLNA_PATH)) {
+    File index = SPIFFS.open(INDEX_DLNA_PATH, "r");
+    if (index) {
+      //lastStation(_randomStation());
+      index.close();
+    }
+  }
+}
+#endif
+
 uint16_t Config::playlistLength(){
   uint16_t out = 0;
   if (SDPLFS()->exists(REAL_INDEX)) {
@@ -1111,6 +1521,16 @@ void Config::setBrightness(bool dosave){
 #endif
 }
 
+void Config::setBrightnessRaw(uint8_t percent) {
+#if BRIGHTNESS_PIN != 255
+  // clamp
+  if (percent > 100) percent = 100;
+
+  // csak a hardver: NEM store, NEM save
+  analogWrite(BRIGHTNESS_PIN, map(percent, 0, 100, 0, 255));
+#endif
+}
+
 void Config::setDspOn(bool dspon, bool saveval){
   if(saveval){
     store.dspon = dspon;
@@ -1133,35 +1553,97 @@ void Config::setDspOn(bool dspon, bool saveval){
   }
 }
 
-void Config::doSleep(){
-  if(BRIGHTNESS_PIN!=255) analogWrite(BRIGHTNESS_PIN, 0);
-  display.deepsleep();
+void Config::doSleep() {
+    if (BRIGHTNESS_PIN != 255) { analogWrite(BRIGHTNESS_PIN, 0); }
+    display.deepsleep();
 #ifdef USE_NEXTION
-  nextion.sleep();
+    nextion.sleep();
 #endif
-#if !defined(ARDUINO_ESP32C3_DEV)
-  if(WAKE_PIN!=255) esp_sleep_enable_ext0_wakeup((gpio_num_t)WAKE_PIN, LOW);
-  esp_sleep_enable_timer_wakeup(config.sleepfor * 60 * 1000000ULL);
-  esp_deep_sleep_start();
+    uint64_t mask = 0;
+#if WAKE_PIN1 >= 0 && WAKE_PIN1 < 64
+    if (rtc_gpio_is_valid_gpio((gpio_num_t)WAKE_PIN1)) {
+        rtc_gpio_pullup_en((gpio_num_t)WAKE_PIN1);
+        rtc_gpio_pulldown_dis((gpio_num_t)WAKE_PIN1);
+        mask |= (1ULL << WAKE_PIN1);
+    }
 #endif
+#if WAKE_PIN2 >= 0 && WAKE_PIN2 < 64
+    if (rtc_gpio_is_valid_gpio((gpio_num_t)WAKE_PIN2)) {
+        rtc_gpio_pullup_en((gpio_num_t)WAKE_PIN2);
+        rtc_gpio_pulldown_dis((gpio_num_t)WAKE_PIN2);
+        mask |= (1ULL << WAKE_PIN2);
+    }
+#endif
+    if (mask != 0) {
+#if CONFIG_IDF_TARGET_ESP32
+        // Classic ESP32 supports ALL_LOW and ANY_HIGH only. Wake inputs use
+        // pull-ups here, so active-low buttons require ALL_LOW on this target.
+        esp_sleep_enable_ext1_wakeup(mask, ESP_EXT1_WAKEUP_ALL_LOW);
+#else
+        esp_sleep_enable_ext1_wakeup(mask, ESP_EXT1_WAKEUP_ANY_LOW);
+#endif
+    }
+    esp_sleep_enable_timer_wakeup(config.sleepfor * 60ULL * 1000000ULL);
+    esp_deep_sleep_start();
 }
 
-void Config::doSleepW(){
-  if(BRIGHTNESS_PIN!=255) analogWrite(BRIGHTNESS_PIN, 0);
-  display.deepsleep();
+void Config::doSleepW() {
+    display.deepsleep();
 #ifdef USE_NEXTION
-  nextion.sleep();
+    nextion.sleep();
 #endif
-#if !defined(ARDUINO_ESP32C3_DEV)
-  if(WAKE_PIN!=255) esp_sleep_enable_ext0_wakeup((gpio_num_t)WAKE_PIN, LOW);
-  esp_deep_sleep_start();
+    uint64_t mask = 0;
+#if WAKE_PIN1 >= 0 && WAKE_PIN1 < 64
+    if (rtc_gpio_is_valid_gpio((gpio_num_t)WAKE_PIN1)) {
+        rtc_gpio_pullup_en((gpio_num_t)WAKE_PIN1);
+        rtc_gpio_pulldown_dis((gpio_num_t)WAKE_PIN1);
+        mask |= (1ULL << WAKE_PIN1);
+    }
 #endif
+#if WAKE_PIN2 >= 0 && WAKE_PIN2 < 64
+    if (rtc_gpio_is_valid_gpio((gpio_num_t)WAKE_PIN2)) {
+        rtc_gpio_pullup_en((gpio_num_t)WAKE_PIN2);
+        rtc_gpio_pulldown_dis((gpio_num_t)WAKE_PIN2);
+        mask |= (1ULL << WAKE_PIN2);
+    }
+#endif
+    delay(200);
+    if (mask != 0) {
+#if CONFIG_IDF_TARGET_ESP32
+        esp_sleep_enable_ext1_wakeup(mask, ESP_EXT1_WAKEUP_ALL_LOW);
+#else
+        esp_sleep_enable_ext1_wakeup(mask, ESP_EXT1_WAKEUP_ANY_LOW);
+#endif
+    }
+    esp_deep_sleep_start();
 }
 
-void Config::sleepForAfter(uint16_t sf, uint16_t sa){
-  sleepfor = sf;
-  if(sa > 0) timekeeper.waitAndDo(sa * 60, doSleep);
-  else doSleep();
+void Config::sleepForAfter(uint16_t sf, uint16_t sa) {
+    sleepfor = sf;
+    if (sa > 0) {
+        timekeeper.waitAndDo(sa * 60, doSleep);
+    } else {
+        doSleep();
+    }
+}
+
+/*----- number to formated string -----*/
+const char* fmtThousands(uint32_t v) {
+    static char buf[16];
+    char        tmp[16];
+    sprintf(tmp, "%lu", v);
+
+    int len = strlen(tmp);
+    int pos = len % 3;
+    int j = 0;
+
+    for (int i = 0; i < len; i++) {
+        if (i && (i % 3) == pos) buf[j++] = ' ';
+        buf[j++] = tmp[i];
+    }
+    buf[j] = 0;
+
+    return buf;
 }
 
 void Config::bootInfo() {
@@ -1207,4 +1689,3 @@ void Config::bootInfo() {
   );
   BOOTLOG("------------------------------------------------");
 }
-

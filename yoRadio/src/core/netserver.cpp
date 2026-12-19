@@ -17,6 +17,11 @@
 #include "../displays/fonts/clockfont_api.h"
 #include "../clock/clock_tts.h"
 
+#ifdef USE_DLNA //DLNA mod
+  #include "../network/dlna_index.h"
+  #include "../network/dlna_service.h"
+#endif
+
 #if DSP_MODEL==DSP_DUMMY
 #define DUMMYDISPLAY
 #endif
@@ -57,39 +62,6 @@ void onWsEvent(AsyncWebSocket *server, AsyncWebSocketClient *client, AwsEventTyp
 
 bool  shouldReboot  = false;
 
-static uint32_t g_vuSaveDue = 0;
-
-static uint16_t parseColor565(const String &val) {
-  String s = val; s.trim();
-  if (s.length() == 0) return 0;
-
-  if (s[0] == '#') { // #RRGGBB
-    if (s.length() != 7) return 0;
-    auto h2 = [](char c)->uint8_t {
-      if (c >= '0' && c <= '9') return c - '0';
-      c |= 0x20; // to lower
-      if (c >= 'a' && c <= 'f') return 10 + c - 'a';
-      return 0;
-    };
-    uint8_t r = (h2(s[1]) << 4) | h2(s[2]);
-    uint8_t g = (h2(s[3]) << 4) | h2(s[4]);
-    uint8_t b = (h2(s[5]) << 4) | h2(s[6]);
-    uint16_t r5 = (r >> 3) & 0x1F;
-    uint16_t g6 = (g >> 2) & 0x3F;
-    uint16_t b5 = (b >> 3) & 0x1F;
-    return (r5 << 11) | (g6 << 5) | b5;
-  }
-
-  if (s.startsWith("0x") || s.startsWith("0X")) {
-    return (uint16_t) strtoul(s.c_str(), nullptr, 16);
-  }
-
-  long v = s.toInt();
-  if (v < 0) v = 0;
-  if (v > 65535) v = 65535;
-  return (uint16_t)v;
-}
-
 #ifdef MQTT_ROOT_TOPIC
 //Ticker mqttplaylistticker;
 bool  mqttplaylistblock = false;
@@ -118,6 +90,231 @@ bool NetServer::begin(bool quiet) {
   webserver.on("/", HTTP_ANY, handleIndex);
   webserver.onNotFound(handleNotFound);
   webserver.onFileUpload(handleUpload);
+//DLNA mod
+#ifdef USE_DLNA
+extern String g_dlnaControlUrl;
+
+/* ================= DLNA INIT ================= */
+webserver.on("/dlna/init", HTTP_GET, [](AsyncWebServerRequest* request) {
+
+//DLNA modplus
+
+   if (dlna_isBusy()) {
+     request->send(429, "application/json", "{\"queued\":false,\"busy\":true}");
+     return;
+   }
+
+   config.resumeAfterModeChange = player.isRunning();
+   if (config.resumeAfterModeChange) {
+     player.sendCommand({PR_STOP, 0});
+   }
+//DLNA modplus
+  DlnaJob j{};
+  j.type  = DJ_INIT;
+  j.reqId = dlna_next_reqId();
+
+  dlna_worker_enqueue(j);
+
+  request->send(202, "application/json", "{\"queued\":true}");
+});
+
+/* ================= DLNA INFO ================= */
+webserver.on("/dlna/info", HTTP_GET, [](AsyncWebServerRequest* request) {
+  String json = "{\"rootObjectId\":\"";
+  json += String(dlnaIDX);
+  json += "\"}";
+  request->send(200, "application/json", json);
+});
+
+/* ================= DLNA LIST ================= */
+webserver.on("/dlna/list", HTTP_GET, [](AsyncWebServerRequest *request) {
+
+  if (!request->hasParam("objectId")) {
+    request->send(400, "application/json",
+      "{\"ok\":false,\"error\":\"Missing objectId\"}");
+    return;
+  }
+
+  if (!g_dlnaControlUrl.length()) {
+    request->send(503, "application/json",
+      "{\"ok\":false,\"error\":\"DLNA not initialized\"}");
+    return;
+  }
+
+  String objectId = request->getParam("objectId")->value();
+  uint32_t start = request->hasParam("start")
+                     ? request->getParam("start")->value().toInt()
+                     : 0;
+
+  String json;
+
+  DlnaIndex idx;
+  bool ok = idx.listContainer(g_dlnaControlUrl, objectId, json, start);
+
+  if (!ok) {
+    request->send(500, "application/json",
+      "{\"ok\":false,\"error\":\"Browse failed\"}");
+    return;
+  }
+
+  AsyncWebServerResponse *r =
+    request->beginResponse(200, "application/json", json);
+  r->addHeader("Cache-Control", "no-store");
+  request->send(r);
+});
+
+
+/* ================= DLNA BUILD ================= */
+webserver.on("/dlna/build", HTTP_GET, [](AsyncWebServerRequest *request){
+  if (!request->hasParam("objectId")) { request->send(400, "text/plain", "Missing objectId"); return; }
+ 
+  String oid = request->getParam("objectId")->value();
+  Serial.printf("[DLNA][HTTP] %s objectId='%s'\n", "/dlna/build", oid.c_str());
+
+  if (dlna_isBusy()) {
+    request->send(429, "application/json", "{\"queued\":false,\"busy\":true}");
+    return;
+  }
+
+  DlnaJob j{};
+  j.type = DJ_BUILD;
+  strlcpy(j.objectId, request->getParam("objectId")->value().c_str(), sizeof(j.objectId));
+  j.reqId = dlna_next_reqId();
+  j.hardLimit = request->hasParam("limit")
+  ? request->getParam("limit")->value().toInt()
+  : 20000;
+
+  dlna_worker_enqueue(j);
+  char buf[96];
+  snprintf(buf, sizeof(buf), "{\"queued\":true,\"reqId\":%u}", (unsigned)j.reqId);
+  request->send(202, "application/json", "{\"queued\":true}");
+});
+
+/* ================= DLNA APPEND ================= */
+webserver.on("/dlna/append", HTTP_GET, [](AsyncWebServerRequest *request){
+  if (!request->hasParam("objectId")) { request->send(400, "text/plain", "Missing objectId"); return; }
+  
+  String oid = request->getParam("objectId")->value();
+  Serial.printf("[DLNA][HTTP] %s objectId='%s'\n", "/dlna/append", oid.c_str());
+
+  if (dlna_isBusy()) {
+    request->send(429, "application/json", "{\"queued\":false,\"busy\":true}");
+    return;
+  }
+
+  DlnaJob j{};
+  j.type = DJ_APPEND;
+  strlcpy(j.objectId, request->getParam("objectId")->value().c_str(), sizeof(j.objectId));
+  j.reqId = dlna_next_reqId();
+  j.hardLimit = request->hasParam("limit")
+  ? request->getParam("limit")->value().toInt()
+  : 20000;
+
+  dlna_worker_enqueue(j);
+  char buf[96];
+  snprintf(buf, sizeof(buf), "{\"queued\":true,\"reqId\":%u}", (unsigned)j.reqId);
+  request->send(202, "application/json", "{\"queued\":true}");
+});
+
+/* ================= DLNA STATUS ================= */
+webserver.on("/dlna/status", HTTP_GET, [](AsyncWebServerRequest *request){
+//DLNA modplus
+  // Build után egyszer reseteljük a DLNA indexet 1-re, hogy a lista első eleme legyen aktív.
+  static uint32_t s_appliedBuildVer = 0;
+  if (!g_dlnaStatus.busy &&
+      g_dlnaStatus.ok &&
+      g_dlnaStatus.playlistVer != 0 &&
+      g_dlnaStatus.playlistVer != s_appliedBuildVer &&
+      strstr(g_dlnaStatus.msg, "build ok") != nullptr) {
+
+    s_appliedBuildVer = g_dlnaStatus.playlistVer;
+
+    Serial.println("[DLNA] Build completed → reset index to 1");
+  }
+
+  char buf[256];
+  snprintf(buf, sizeof(buf),
+    "{\"busy\":%s,\"ok\":%s,\"err\":%d,\"reqId\":%u,\"playlistVer\":%u,\"msg\":\"%s\"}",
+    g_dlnaStatus.busy ? "true":"false",
+    g_dlnaStatus.ok ? "true":"false",
+    g_dlnaStatus.err,
+    (unsigned)g_dlnaStatus.reqId,
+    (unsigned)g_dlnaStatus.playlistVer,
+    g_dlnaStatus.msg
+  );
+
+  // Cache OFF a statusra
+  AsyncWebServerResponse *r = request->beginResponse(200, "application/json", buf);
+  r->addHeader("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
+  r->addHeader("Pragma", "no-cache");
+  request->send(r);
+});
+
+webserver.on("/playlist/dlna", HTTP_GET, [](AsyncWebServerRequest *request) {
+  bool resume = config.resumeAfterModeChange;
+
+  config.store.playlistSource = PL_SRC_DLNA;
+  config.saveValue(&config.store.playlistSource, (uint8_t)PL_SRC_DLNA);
+
+#ifdef USE_SD
+  if (config.getMode() == PM_SDCARD) {
+    config.changeMode(PM_WEB);
+  }
+#endif
+
+  if (config.getMode() != PM_WEB) {
+     config.changeMode(PM_WEB);
+  } else {
+    config.loadStation(config.store.lastDlnaStation);
+
+    if (player_on_station_change) player_on_station_change();
+    netserver.requestOnChange(GETINDEX, 0);
+  }
+  
+    if (resume) {
+      Serial.println("[DLNA] Resume playback with DLNA playlist");
+      player.sendCommand({PR_PLAY, (int)config.store.lastDlnaStation});
+    }
+
+  config.resumeAfterModeChange = false;
+
+  netserver.requestOnChange(GETINDEX, 0);
+  netserver.requestOnChange(GETPLAYERMODE, 0);
+
+  request->send(200, "text/plain", "OK");
+});
+
+webserver.on("/playlist/web", HTTP_GET, [](AsyncWebServerRequest *request) {
+ bool resume = config.resumeAfterModeChange;
+  config.resumeAfterModeChange = player.isRunning();
+  Serial.printf("[MODE] WEB enter, resume=%d\n", config.resumeAfterModeChange);
+
+  config.store.playlistSource = PL_SRC_WEB;
+  config.saveValue(&config.store.playlistSource, (uint8_t)PL_SRC_WEB);
+
+  if (config.getMode() != PM_WEB) {
+    config.changeMode(PM_WEB);
+  } else {
+    // nincs mode reset → csak visszatöltjük az indexet
+    config.loadStation(config.lastStation());
+
+    if (player_on_station_change) player_on_station_change();
+    netserver.requestOnChange(GETINDEX, 0);
+  }
+
+  if (resume) {
+    Serial.println("[DLNA] Resume playback after browser exit");
+    player.sendCommand({PR_PLAY, config.lastStation()});
+  }
+  config.resumeAfterModeChange = false;
+
+  netserver.requestOnChange(GETINDEX, 0);
+  netserver.requestOnChange(GETPLAYERMODE, 0);
+
+  request->send(200, "text/plain", "OK");
+});
+
+#endif
 
 /* ------------------Get current config for WebUI------------------ */
 webserver.on("/get", HTTP_GET, [](AsyncWebServerRequest *request){
@@ -125,24 +322,11 @@ webserver.on("/get", HTTP_GET, [](AsyncWebServerRequest *request){
     auto &s = config.store;
     uint8_t ly = config.store.vuLayout;
     bool vuDefAvail =
-    #if (DSP_MODEL==DSP_GC9A01 || DSP_MODEL==DSP_GC9A01A || DSP_MODEL==DSP_GC9A01_I80 || DSP_MODEL==DSP_ST7789_76 || DSP_MODEL==DSP_ST7789_240)
+    #if (DSP_MODEL==DSP_GC9A01 || DSP_MODEL==DSP_GC9A01A || DSP_MODEL==DSP_GC9A01_I80 || DSP_MODEL==DSP_ST7789_76 || DSP_MODEL==DSP_ST7789_240 || DSP_MODEL==DSP_NV3007_142)
      false;
     #else
      true;
     #endif
-
-    auto barsByLy = [&](uint8_t L)->uint8_t {
-      switch(L){ case 1: return s.vuBarCountStr; case 2: return s.vuBarCountBbx; case 3: return s.vuBarCountStd; default: return s.vuBarCountDef; }
-    };
-    auto heightByLy = [&](uint8_t L)->uint8_t {
-      switch(L){ case 1: return s.vuBarHeightStr;   case 2: return s.vuBarHeightBbx;   case 3: return s.vuBarHeightStd;   default: return s.vuBarHeightDef; }
-    };
-    auto gapByLy = [&](uint8_t L)->uint8_t {
-      switch(L){ case 1: return s.vuBarGapStr;   case 2: return s.vuBarGapBbx;   case 3: return s.vuBarGapStd;   default: return s.vuBarGapDef; }
-    };
-    auto fadeByLy = [&](uint8_t L)->uint8_t {
-      switch(L){ case 1: return s.vuFadeSpeedStr;   case 2: return s.vuFadeSpeedBbx;   case 3: return s.vuFadeSpeedStd;   default: return s.vuFadeSpeedDef; }
-    };
 
     String json = "{";
     json += "\"enabled\":" + String(s.vumeter ? 1 : 0) + ",";
@@ -169,11 +353,27 @@ webserver.on("/get", HTTP_GET, [](AsyncWebServerRequest *request){
     json += "\"midPct\":"  + String((int)REF_BY_LAYOUT(config.store, vuMidPct,  ly)) + ",";
     json += "\"highPct\":" + String((int)REF_BY_LAYOUT(config.store, vuHighPct, ly)) + ",";
     json += "\"dateFormat\":" + String(config.store.dateFormat) + ",";
+    json += "\"labelBgColor\":" + String(s.vuLabelBgColor) + ",";
+    json += "\"labelTextColor\":" + String(s.vuLabelTextColor) + ",";
+    json += "\"labelHeight\":"    + String((int)REF_BY_LAYOUT(config.store, vuLabelHeight, ly)) + ",";
     json += "\"peakColor\":" + String(s.vuPeakColor);
     json += "}";
     request->send(200, "application/json", json);
     return;
   }
+
+#ifdef USE_LEDSTRIP_PLUGIN
+  if (request->hasParam("ledstrip")) {
+    String json = "{";
+    json += "\"lsEnabled\":"    + String(config.store.lsEnabled    ? 1 : 0) + ",";
+    json += "\"lsSsEnabled\":"  + String(config.store.lsSsEnabled  ? 1 : 0) + ",";
+    json += "\"lsModel\":"      + String((int)config.store.lsModel)          + ",";
+    json += "\"lsBrightness\":" + String((int)config.store.lsBrightness);
+    json += "}";
+    request->send(200, "application/json", json);
+    return;
+  }
+#endif
 
   if (request->hasParam("config")) {
     String json = "{";
@@ -184,11 +384,24 @@ webserver.on("/get", HTTP_GET, [](AsyncWebServerRequest *request){
     json += "\"clockFont\":"  + String((int)clockfont_clamp_id(config.store.clockFontId)) + ",";
     json += "\"clockFonts\":" + String((int)clockfont_count())+ ",";
     json += "\"stationLine\":" + String(config.store.stationLine ? 1 : 0) + ",";
+    json += "\"shortWeather\":" + String(config.store.shortWeather ? 1 : 0) + ",";
+    json += "\"weatherIconSet\":" + String((int)config.store.weatherIconSet) + ",";
     json += "\"ttsenabled\":"  + String(config.store.ttsEnabled ? 1 : 0) + ",";
     json += "\"ttsduringplayback\":" + String(config.store.ttsDuringPlayback ? 1 : 0) + ",";
     json += "\"clockfontmono\":" + String(config.store.clockFontMono ? 1 : 0) + ",";
+    json += "\"metaStNameSkip\":"  + String(config.store.metaStNameSkip ? 1 : 0) + ",";
+    json += "\"directChannelChange\":"  + String(config.store.directChannelChange ? 1 : 0) + ",";
+    json += "\"hours12\":"  + String(config.store.hours12 ? 1 : 0) + ",";
+    json += "\"monoTheme\":"  + String(config.store.monoTheme ? 1 : 0) + ",";
     json += "\"ttsinterval\":" + String((int)config.store.ttsInterval) + ",";
+    json += "\"stationsListReturnTime\":" + String((int)config.store.stationsListReturnTime) + ",";
     json += "\"grndHeight\":" + String(config.store.grndHeight) + ",";
+    json += "\"blDimEnable\":"  + String(config.store.blDimEnable ? 1 : 0) + ",";
+    json += "\"blDimLevel\":" + String((int)config.store.blDimLevel) + ",";
+    json += "\"blDimInterval\":" + String((int)config.store.blDimInterval) + ",";
+    json += "\"playlistMode\":"  + String(config.store.playlistMode ? 1 : 0) + ",";
+    json += "\"stallWatchdog\":"  + String(config.store.stallWatchdog ? 1 : 0) + ",";
+    json += "\"pressureSlope_x1000\":" + String(config.store.pressureSlope_x1000) + ",";
     json += "\"ttsdndstart\":\"" + String(config.store.ttsDndStart) + "\",";
     json += "\"ttsdndstop\":\""  + String(config.store.ttsDndStop)  + "\"";
     json += "}";
@@ -207,370 +420,51 @@ webserver.on("/get", HTTP_GET, [](AsyncWebServerRequest *request){
   handleMyThemeUpload
   );
   /* ------------------myTheme webUI upload---------------*/
-  /* ------------------vuLayout webUI change---------------*/
-  webserver.on("/setvuLayout", HTTP_GET, [](AsyncWebServerRequest *request){
-   if (request->hasParam("value")) {
-    int v = request->getParam("value")->value().toInt();
-    config.store.vuLayout = v;
-    config.eepromWrite(EEPROM_START, config.store);
-    display.putRequest(DSP_RECONF,0);
-    request->send(200, "text/plain", "VU layout changed. Applying...");
-    
-   } else {
-    request->send(400, "text/plain", "Missing value param");
-   }
-  });
- /* ------------------vuLayout webUI change---------------*/
- /* ------------------VU runtime set (layout/bars/gap/midColor)---------------*/
-  webserver.on("/setvu", HTTP_GET, [](AsyncWebServerRequest *request){
-  if (!request->hasParam("name") || !request->hasParam("value")) {
-    request->send(400, "text/plain", "Missing params"); return;
-  }
-  String name  = request->getParam("name")->value();
-  String value = request->getParam("value")->value();
+webserver.on("/setvuLayout", HTTP_GET, [](AsyncWebServerRequest *request){
+  CmdHttp::handleSetVuLayout(request);
+});
 
-  auto &st = config.store;
-  uint8_t ly = st.vuLayout;
-  bool needReconf = false;
+webserver.on("/setvu", HTTP_GET, [](AsyncWebServerRequest *request){
+  CmdHttp::handleSetVu(request);
+});
 
-  // Opcionális: adott layout slot címzése (&layout=0..3), ha nem akarsz átváltani rá
-  if (request->hasParam("layout") && name != "layout") {
-    ly = (uint8_t) constrain(request->getParam("layout")->value().toInt(), 0, 3);
-  }
-
-  bool ok = true;
-
-  if (name == "enabled") {
-    uint8_t v = value.toInt() ? 1 : 0;
-    st.vumeter = v;
-    config.eepromWrite(EEPROM_START, st);
-
-    display.putRequest(SHOWVUMETER, 0); 
-    display.putRequest(CLOCK, 0); 
-    request->send(200, "text/plain", "OK");
-    return;
-  }
-  else if (name == "layout") {
-  uint8_t v = (uint8_t)constrain(value.toInt(), 0, 3);
-#if (DSP_MODEL==DSP_GC9A01 || DSP_MODEL==DSP_GC9A01A || DSP_MODEL==DSP_GC9A01_I80 || DSP_MODEL==DSP_ST7789_76)
-  if (v == 0) v = 2;
-#endif
-  st.vuLayout = v;
-    if (st.vumeter) needReconf = true;
-  }
-  else if (name == "bars") {
-    if (!st.vumeter) { request->send(409, "text/plain", "VU disabled"); return; }
-    REF_BY_LAYOUT(st, vuBarCount, ly) = (uint8_t)constrain(value.toInt(), 5, 64);
-    needReconf = true;
-  }
-  else if (name == "gap") {
-    if (!st.vumeter) { request->send(409, "text/plain", "VU disabled"); return; }
-    REF_BY_LAYOUT(st, vuBarGap, ly)    = (uint8_t)constrain(value.toInt(), 0, 6);
-    needReconf = true;
-  }
-  else if (name == "height") {
-    if (!st.vumeter) { request->send(409, "text/plain", "VU disabled"); return; }
-    REF_BY_LAYOUT(st, vuBarHeight, ly)    = (uint8_t)constrain(value.toInt(), 1, 50);
-    needReconf = true;
-  }
-  else if (name == "fade") {
-    if (!st.vumeter) { request->send(409, "text/plain", "VU disabled"); return; }
-    REF_BY_LAYOUT(st, vuFadeSpeed, ly) = (uint8_t)constrain(value.toInt(), 0, 20);
-  }
-  else if (name == "midColor") {
-    st.vuMidColor = parseColor565(value);
-  }
-  else if (name == "alphaUp") {
-    if (!st.vumeter) { request->send(409, "text/plain", "VU disabled"); return; }
-    REF_BY_LAYOUT(st, vuAlphaUp, ly) = (uint8_t)constrain(value.toInt(), 0, 100);
-  }
-  else if (name == "alphaDown") {
-    if (!st.vumeter) { request->send(409, "text/plain", "VU disabled"); return; }
-    REF_BY_LAYOUT(st, vuAlphaDn, ly) = (uint8_t)constrain(value.toInt(), 0, 100);
-  }
-  else if (name == "pUp") {
-    if (!st.vumeter) { request->send(409, "text/plain", "VU disabled"); return; }
-    REF_BY_LAYOUT(st, vuPeakUp, ly) = (uint8_t)constrain(value.toInt(), 0, 100);
-  }
-  else if (name == "pDown") {
-    if (!st.vumeter) { request->send(409, "text/plain", "VU disabled"); return; }
-    REF_BY_LAYOUT(st, vuPeakDn, ly) = (uint8_t)constrain(value.toInt(), 0, 100);
-  }
-  else if (name == "peakColor") {
-    st.vuPeakColor = parseColor565(value);
-  }
-  else if (name == "midOn") {
-    uint8_t on = value.toInt() ? 1 : 0;
-    config.store.vuMidOn = on;
-    if (on) {
-      uint16_t user = config.store.vuMidUserColor ? config.store.vuMidUserColor : config.store.vuMidColor;
-      config.store.vuMidColor = user;
-    } else {
-      config.store.vuMidUserColor = config.store.vuMidColor;
-      config.store.vuMidColor = config.theme.vumin;
-    }
-  }
-  else if (name == "peakOn") {
-    uint8_t on = value.toInt() ? 1 : 0;
-    config.store.vuPeakOn = on;
-    if (on) {
-      uint16_t user = config.store.vuPeakUserColor ? config.store.vuPeakUserColor : config.store.vuPeakColor;
-      config.store.vuPeakColor = user;
-    } else {
-      config.store.vuPeakUserColor = config.store.vuPeakColor;
-      config.store.vuPeakColor = config.theme.background;
-    }
-  }
-  else if (name == "midPct") {
-    uint8_t pct = (uint8_t)constrain(value.toInt(), 0, 100);
-    REF_BY_LAYOUT(st, vuMidPct, ly) = pct;
-
-    uint8_t hp = REF_BY_LAYOUT(st, vuHighPct, ly);
-    if (hp < pct) REF_BY_LAYOUT(st, vuHighPct, ly) = pct;
-  }
-
-  else if (name == "highPct") {
-    uint8_t pct = (uint8_t)constrain(value.toInt(), 0, 100);
-    REF_BY_LAYOUT(st, vuHighPct, ly) = pct;
-
-    uint8_t mp = REF_BY_LAYOUT(st, vuMidPct, ly);
-    if (pct < mp) REF_BY_LAYOUT(st, vuMidPct, ly) = pct;
-  }
-
-  else if (name == "expo") {
-    if (!st.vumeter) { request->send(409, "text/plain", "VU disabled"); return; }
-    // 50..300 → 0.50..3.00 gamma jellegű expo
-    REF_BY_LAYOUT(st, vuExpo, ly) = (uint8_t)constrain(value.toInt(), 50, 300);
-  }
-  else if (name == "floor") {
-    if (!st.vumeter) { request->send(409, "text/plain", "VU disabled"); return; }
-    // 0..95% (hogy maradjon hely a ceil-nek)
-    uint8_t v = (uint8_t)constrain(value.toInt(), 0, 95);
-    REF_BY_LAYOUT(st, vuFloor, ly) = v;
-    // min. 5% különbség
-    uint8_t c = REF_BY_LAYOUT(st, vuCeil, ly);
-    if (c <= v + 5) REF_BY_LAYOUT(st, vuCeil, ly) = (uint8_t)constrain(v + 5, 1, 100);
-  }
-  else if (name == "ceil") {
-    if (!st.vumeter) { request->send(409, "text/plain", "VU disabled"); return; }
-    // 5..100%
-    uint8_t v = (uint8_t)constrain(value.toInt(), 5, 100);
-    REF_BY_LAYOUT(st, vuCeil, ly) = v;
-    // min. 5% különbség
-    uint8_t f = REF_BY_LAYOUT(st, vuFloor, ly);
-    if (v <= f + 5) REF_BY_LAYOUT(st, vuFloor, ly) = (uint8_t)constrain(v - 5, 0, 95);
-  }
-  else if (name == "gain") {
-    if (!st.vumeter) { request->send(409, "text/plain", "VU disabled"); return; }
-    // 50..200 → 0.50..2.00
-    REF_BY_LAYOUT(st, vuGain, ly) = (uint8_t)constrain(value.toInt(), 50, 200);
-  }
-  else if (name == "knee") {
-    if (!st.vumeter) { request->send(409, "text/plain", "VU disabled"); return; }
-    // 0..20%
-    REF_BY_LAYOUT(st, vuKnee, ly) = (uint8_t)constrain(value.toInt(), 0, 20);
-  }
-  else {
-    request->send(400, "text/plain", "Unknown name"); return;
-  }
-
-  const bool isHeavy =
-    (name=="expo" || name=="floor" || name=="ceil" || name=="gain" || name=="knee" ||
-     name=="alphaUp" || name=="alphaDown" || name=="pUp" || name=="pDown" ||
-     name=="midPct" || name=="highPct" || name=="fade" || name=="midColor" || name=="peakColor");
-
-  bool saveNow = !isHeavy;  // alap: a nehéz paramétereket halasztjuk
-  if (request->hasParam("save")) {
-    saveNow = request->getParam("save")->value().toInt() != 0;
-  }
-
-  if (saveNow) {
-    config.eepromWrite(EEPROM_START, config.store);
-  } else {
-    g_vuSaveDue = millis() + 1200;
-  }
-
-  if (needReconf) display.putRequest(DSP_RECONF, 0);
-
-  request->send(200, "text/plain", "OK");
-  });
-/* --------------------------------------------------------------------------*/
 webserver.on("/setdate", HTTP_GET, [](AsyncWebServerRequest *request){
-  if (!request->hasParam("value")) {
-    request->send(400, "text/plain", "Missing param");
-    return;
-  }
-  int v = request->getParam("value")->value().toInt();
-  v = constrain(v, 0, 5);
-
-  config.store.dateFormat = (uint8_t)v;
-  config.eepromWrite(EEPROM_START, config.store);
-
-  // display.putRequest(DSP_REDRAW, 0);
-  display.putRequest(CLOCK, 0);
-
-  request->send(200, "text/plain", "OK");
+  CmdHttp::handleSetDate(request);
 });
-/* --------------------------------------------------------------------------*/
+
 webserver.on("/setnameday", HTTP_GET, [](AsyncWebServerRequest *request){
-  if (!request->hasParam("value")) {
-    request->send(400, "text/plain", "Missing param");
+  CmdHttp::handleSetNameday(request);
+});
+
+webserver.on("/set", HTTP_GET, [](AsyncWebServerRequest *request){
+  CmdHttp::handleSet(request);
+});
+
+#if IR_PIN!=255
+webserver.on("/ircodes.csv", HTTP_GET, [](AsyncWebServerRequest *request){
+  // Ha nincs egyetlen betanított kód sem, 404-et adunk vissza
+  bool hasAny = false;
+  for (int i = 0; i < 19 && !hasAny; i++)
+    for (int j = 0; j < 3 && !hasAny; j++)
+      if (config.ircodes.irVals[i][j] != 0) hasAny = true;
+  if (!hasAny) {
+    request->send(404, "text/plain", "No IR codes recorded yet");
     return;
   }
-  int v = request->getParam("value")->value().toInt();
-  v = constrain(v, 0, 1);
-
-  config.store.showNameday = (uint8_t)v;
-  config.eepromWrite(EEPROM_START, config.store);
-
-  // építsük újra az UI-t, hogy a DateWidget initkor megkapja az állapotot
-  display.putRequest(CLOCK, 0);
-
-  request->send(200, "text/plain", "OK");
+  if (!config.exportIR()) {
+    request->send(500, "text/plain", "IR export failed");
+    return;
+  }
+  AsyncWebServerResponse *response = request->beginResponse(SPIFFS, IR_CSV_PATH, "text/csv", true);
+  request->send(response);
 });
-   /* ------------------AutoStart/Stop Timer save------------------ */
-  webserver.on("/set", HTTP_GET, [](AsyncWebServerRequest *request) {
-   bool touched = false;
-   bool changed = false;
+#endif
 
-   if (request->hasParam("autoStartTime")) {
-    String val = request->getParam("autoStartTime")->value();
-    strlcpy(config.store.autoStartTime, val.c_str(), sizeof(config.store.autoStartTime));
-    changed = true;
-   }
-
-   if (request->hasParam("autoStopTime")) {
-    String val = request->getParam("autoStopTime")->value();
-    strlcpy(config.store.autoStopTime, val.c_str(), sizeof(config.store.autoStopTime));
-    changed = true;
-   }
-
-   // --- Elevation / grndHeight (m) ---
-   if (request->hasParam("grndHeight")) { 
-     touched = true;
-     int gh = request->getParam("grndHeight")->value().toInt();
-     gh = constrain(gh, 0, 3000); 
-     if (gh != (int)config.store.grndHeight) {
-       config.store.grndHeight = (uint16_t)gh;
-       changed = true;
-     }
-   }
-
-  // --- clockFontMono enabled ---
-  if (request->hasParam("clockFontMono")) {
-    touched = true;
-    uint8_t v = request->getParam("clockFontMono")->value().toInt() ? 1 : 0;
-    if (v != config.store.clockFontMono) {
-      config.store.clockFontMono = v;
-      changed = true;
-      display.putRequest(DSP_RECONF, 0);
-    }
-  }
-
-  // --- TTS enabled ---
-  if (request->hasParam("ttsEnabled")) {
-    touched = true;
-    uint8_t v = request->getParam("ttsEnabled")->value().toInt() ? 1 : 0;
-    if (v != config.store.ttsEnabled) {
-      config.store.ttsEnabled = v;
-      clock_tts_enabled = (v != 0);           // runtime azonnal
-      changed = true;
-    }
-  }
-
-  // --- TTS during playback ---
-  if (request->hasParam("ttsDuringPlayback")) {
-    touched = true;
-    uint8_t v = request->getParam("ttsDuringPlayback")->value().toInt() ? 1 : 0;
-    if (v != config.store.ttsDuringPlayback) {
-      config.store.ttsDuringPlayback = v;
-      changed = true;
-    }
-  }
-
-  // --- TTS interval (perc) ---
-  if (request->hasParam("ttsInterval")) {
-    touched = true;
-    int iv = constrain(request->getParam("ttsInterval")->value().toInt(), 1, 240);
-    if (iv != (int)config.store.ttsInterval) {
-      config.store.ttsInterval = (uint8_t)iv;
-      clock_tts_interval = iv;         // runtime azonnal
-      changed = true;
-    }
-  }
-
-  // --- TTS DND RESET ---
-  if (request->hasParam("dndReset")) {
-    touched = true;
-    if (strlen(config.store.ttsDndStart) || strlen(config.store.ttsDndStop)) {
-      config.store.ttsDndStart[0] = '\0';
-      config.store.ttsDndStop[0]  = '\0';
-      changed = true;
-    }
-  }
-
-  // --- TTS DND APPLY (HH:MM) ---
-  if (request->hasParam("dndStartTime")) {
-    touched = true;
-    String val = request->getParam("dndStartTime")->value();
-    if (val.length() <= 5 && val.indexOf(':') == 2) {
-      if (strncmp(config.store.ttsDndStart, val.c_str(), sizeof(config.store.ttsDndStart)-1) != 0) {
-        strlcpy(config.store.ttsDndStart, val.c_str(), sizeof(config.store.ttsDndStart));
-        changed = true;
-      }
-    }
-  }
-  
-  if (request->hasParam("dndStopTime")) {
-    touched = true;
-    String val = request->getParam("dndStopTime")->value();
-    if (val.length() <= 5 && val.indexOf(':') == 2) {
-      if (strncmp(config.store.ttsDndStop, val.c_str(), sizeof(config.store.ttsDndStop)-1) != 0) {
-        strlcpy(config.store.ttsDndStop, val.c_str(), sizeof(config.store.ttsDndStop));
-        changed = true;
-      }
-    }
-  }
-
-  // --- Station Line / Border switch ---
-  if (request->hasParam("stationLine")) {
-    touched = true;
-    uint8_t v = request->getParam("stationLine")->value().toInt() ? 1 : 0;
-    if (v != config.store.stationLine) {
-      config.store.stationLine = v;
-      changed = true;
-      display.putRequest(DSP_RECONF, 0);
-   }
-  }
-
-  if (touched) {
-    if (changed) config.eepromWrite(EEPROM_START, config.store);
-    request->send(200, "text/plain", changed ? "OK" : "NOCHANGE");
-  } else {
-    request->send(400, "text/plain", "Missing parameters");
-  }
-
+webserver.on("/setClockFont", HTTP_GET, [](AsyncWebServerRequest *request){
+  CmdHttp::handleSetClockFont(request);
 });
-  /* ------------------AutoStart/Stop Timer save------------------ */
-/* ------------------Clock font webUI change---------------*/
-  webserver.on("/setClockFont", HTTP_GET, [](AsyncWebServerRequest *request){
-    if (!request->hasParam("id")) {
-      request->send(400, "text/plain", "Missing id param");
-      return;
-    }
-    uint8_t id = (uint8_t) request->getParam("id")->value().toInt();
-    id = clockfont_clamp_id(id); 
-
-    bool changed = (config.store.clockFontId != id);
-    config.store.clockFontId = id;
-    config.eepromWrite(EEPROM_START, config.store);
-
-    display.putRequest(CLOCK, 0);
-
-  request->send(200, "text/plain", changed ? "Clock font changed" : "Clock font unchanged");
-  });
-/* ------------------Clock font webUI change---------------*/
   webserver.serveStatic("/", SPIFFS, "/www/").setCacheControl("max-age=31536000");
+
 #ifdef CORS_DEBUG
   DefaultHeaders::Instance().addHeader(F("Access-Control-Allow-Origin"), F("*"));
   DefaultHeaders::Instance().addHeader(F("Access-Control-Allow-Headers"), F("content-type"));
@@ -580,6 +474,9 @@ webserver.on("/setnameday", HTTP_GET, [](AsyncWebServerRequest *request){
   //  MDNS.begin(config.store.mdnsname);
   websocket.onEvent(onWsEvent);
   webserver.addHandler(&websocket);
+#ifdef USE_DLNA //DLNA mod
+  dlna_worker_start();
+#endif
   if(!quiet) Serial.println("done");
   return true;
 }
@@ -657,18 +554,28 @@ void NetServer::processQueue(){
     wsBuf[0]='\0';
     switch (request.type) {
       case PLAYLIST:        getPlaylist(clientId); break;
-      case PLAYLISTSAVED:   {
-        #ifdef USE_SD
-        if(config.getMode()==PM_SDCARD) {
-        //  config.indexSDPlaylist();
+      case PLAYLISTSAVED: {
+      #ifdef USE_SD
+        if (config.getMode() == PM_SDCARD) {
           config.initSDPlaylist();
         }
-        #endif
-        if(config.getMode()==PM_WEB){
-          config.indexPlaylist(); 
-          config.initPlaylist(); 
+      #endif
+
+      #ifdef USE_DLNA  //DLNA mod
+        if (config.getMode() == PM_WEB && config.store.playlistSource == PL_SRC_DLNA) {
+          config.indexDLNAPlaylist();
+          config.initDLNAPlaylist();
+          break;
         }
-        getPlaylist(clientId); break;
+      #endif
+
+        if (config.getMode() == PM_WEB) {
+          config.indexPlaylist();
+          config.initPlaylist();
+        }
+
+        getPlaylist(clientId);
+        break;
       }
       case GETACTIVE: {
           bool dbgact = false, nxtn=false;
@@ -693,9 +600,9 @@ void NetServer::processQueue(){
             if (BRIGHTNESS_PIN != 255 || nxtn || dbgact)        APPEND_GROUP("group_brightness");
             if (DSP_CAN_FLIPPED || dbgact)                      APPEND_GROUP("group_tft");
             if (TS_MODEL != TS_MODEL_UNDEFINED || dbgact)       APPEND_GROUP("group_touch");
-            if (DSP_MODEL == DSP_NOKIA5110)                     APPEND_GROUP("group_nokia");
+            if (DSP_MODEL == DSP_NOKIA5110)                     {APPEND_GROUP("group_nokia");}
                                                                 APPEND_GROUP("group_timezone");
-            if (SHOW_WEATHER || dbgact)                         APPEND_GROUP("group_weather");
+            if (SHOW_WEATHER || dbgact)                         {APPEND_GROUP("group_weather");}
                                                                 APPEND_GROUP("group_timer");    /* ----- Auto On-Off Timer ----- */
                                                                 APPEND_GROUP("group_controls");
             if (ENC_BTNL != 255 || ENC2_BTNL != 255 || dbgact)  APPEND_GROUP("group_encoder");
@@ -732,7 +639,7 @@ void NetServer::processQueue(){
                                   config.store.audioinfo, 
                                   config.store.vumeter, 
                                   config.store.softapdelay,
-                                  config.vuThreshold,
+                                  config.vuRefLevel,
                                   config.store.mdnsname,
                                   config.ipToStr(WiFi.localIP()),
                                   config.store.abuff,
@@ -799,10 +706,40 @@ void NetServer::processQueue(){
       case EQUALIZER:     sprintf (wsBuf, "{\"payload\":[{\"id\":\"bass\", \"value\": %d}, {\"id\": \"middle\", \"value\": %d}, {\"id\": \"trebble\", \"value\": %d}]}", config.store.bass, config.store.middle, config.store.trebble); break;
       case BALANCE:       sprintf (wsBuf, "{\"payload\":[{\"id\": \"balance\", \"value\": %d}]}", config.store.balance); break;
       case SDINIT:        sprintf (wsBuf, "{\"sdinit\": %d}", SDC_CS!=255); break;
-      case GETPLAYERMODE: sprintf (wsBuf, "{\"playermode\": \"%s\"}", config.getMode()==PM_SDCARD?"modesd":"modeweb"); break;
-      #ifdef USE_SD
-        case CHANGEMODE:    config.changeMode(config.newConfigMode); return; break;
-      #endif
+      case GETPLAYERMODE: { //DLNA mod
+#ifdef USE_DLNA  
+      if (config.getMode() == PM_WEB && config.store.playlistSource == PL_SRC_DLNA) {
+          sprintf(wsBuf, "{\"playermode\": \"modedlna\"}");
+      } else
+#endif
+      if (config.getMode() == PM_SDCARD) {
+          sprintf(wsBuf, "{\"playermode\": \"modesd\"}");
+        } else {
+          sprintf(wsBuf, "{\"playermode\": \"modeweb\"}");
+        }
+        break;
+      }
+#ifdef USE_SD
+      case CHANGEMODE:
+        config.changeMode(config.newConfigMode);
+
+      #ifdef USE_DLNA //DLNA modplus
+      if (config.resumeAfterModeChange) {
+        uint16_t st =
+          (config.getMode() == PM_SDCARD)
+            ? config.store.lastSdStation
+            : (config.store.playlistSource == PL_SRC_DLNA
+                ? config.store.lastDlnaStation
+                : config.store.lastStation);
+
+        Serial.printf("[MODE] Resume playback → station %u\n", st);
+        player.sendCommand({PR_PLAY, st});
+        config.resumeAfterModeChange = false;
+      }
+      #endif //DLNA modplus
+  return;
+  break;
+#endif
       default:          break;
     }
     if (strlen(wsBuf) > 0) {
@@ -844,7 +781,7 @@ void NetServer::irToWs(const char* protocol, uint64_t irvalue) {
 void NetServer::irValsToWs() {
   if (!irRecordEnable) return;
   wsBuf[0]='\0';
-  sprintf (wsBuf, "{\"irvals\": [%llu, %llu, %llu]}", config.ircodes.irVals[config.irindex][0], config.ircodes.irVals[config.irindex][1], config.ircodes.irVals[config.irindex][2]);
+  sprintf (wsBuf, "{\"irvals\": [%llu, %llu, %llu]}", config.ircodes.irVals[config.irBtnId][0], config.ircodes.irVals[config.irBtnId][1], config.ircodes.irVals[config.irBtnId][2]);
   websocket.textAll(wsBuf);
 }
 #endif
@@ -874,7 +811,10 @@ void NetServer::onWsMessage(void *arg, uint8_t *data, size_t len, uint8_t client
 
       // === VU Layout ===
       if (strcmp(_wscmd, "vuLayout") == 0) {
-        uint8_t valb = (uint8_t)atoi(_wsval);
+        uint8_t valb = (uint8_t)constrain(atoi(_wsval), 0, 3);
+#if (DSP_MODEL==DSP_GC9A01 || DSP_MODEL==DSP_GC9A01A || DSP_MODEL==DSP_GC9A01_I80 || DSP_MODEL==DSP_ST7789_76 || DSP_MODEL==DSP_ST7789_240 || DSP_MODEL==DSP_NV3007_142)
+        if (valb == 0) valb = 2;
+#endif
         config.saveValue(&config.store.vuLayout, valb);
         return;
       }
@@ -938,7 +878,24 @@ void NetServer::onWsMessage(void *arg, uint8_t *data, size_t len, uint8_t client
         if (player.isRunning()) player.sendCommand({PR_PLAY, -config.lastStation()});
         return;
       }
+#ifdef USE_DLNA //DLNA mod
+      // ===== WEB playlist aktiválás =====
+      if (strcmp(_wscmd, "playlist") == 0 && strcmp(_wsval, "web") == 0) {
 
+        Serial.println("[WEB] Switch to WEB playlist");
+
+        config.store.playlistSource = PL_SRC_WEB;
+        config.saveValue(&config.store.playlistSource, (uint8_t)PL_SRC_WEB);
+      
+        config.indexPlaylist();
+        config.initPlaylist();
+
+        netserver.requestOnChange(GETINDEX, 0);
+        netserver.requestOnChange(GETPLAYERMODE, 0);
+
+        return;
+      }
+#endif
       if (cmd.exec(_wscmd, _wsval, clientId)) {
         return;
       }
@@ -948,7 +905,8 @@ void NetServer::onWsMessage(void *arg, uint8_t *data, size_t len, uint8_t client
 
 
 void NetServer::getPlaylist(uint8_t clientId) {
-  sprintf(nsBuf, "{\"file\": \"http://%s%s\"}", config.ipToStr(WiFi.localIP()), PLAYLIST_PATH);
+  //sprintf(nsBuf, "{\"file\": \"http://%s%s\"}", config.ipToStr(WiFi.localIP()), PLAYLIST_PATH);
+  sprintf(nsBuf, "{\"file\": \"http://%s%s\"}", config.ipToStr(WiFi.localIP()), REAL_PLAYL);  //DLNA mod
   if (clientId == 0) { websocket.textAll(nsBuf); } else { websocket.text(clientId, nsBuf); }
 }
 
@@ -1020,7 +978,7 @@ void handleUpload(AsyncWebServerRequest *request, String filename, size_t index,
         //player.sendCommand({PR_STOP, 0});
         if(SPIFFS.exists(PLAYLIST_PATH)) SPIFFS.remove(PLAYLIST_PATH);
         if(SPIFFS.exists(INDEX_PATH)) SPIFFS.remove(INDEX_PATH);
-        if(SPIFFS.exists(PLAYLIST_SD_PATH)) SPIFFS.remove(PLAYLIST_SD_PATH);
+        if(SPIFFS.exists(PLAYLIST_SD_PATH)) SPIFFS.remove(PLAYLIST_SD_PATH); 
         if(SPIFFS.exists(INDEX_SD_PATH)) SPIFFS.remove(INDEX_SD_PATH);
       }
       freeSpace = (float)SPIFFS.totalBytes()/100*68-SPIFFS.usedBytes();
@@ -1067,7 +1025,7 @@ void handleUpload(AsyncWebServerRequest *request, String filename, size_t index,
     if (!index) {
       player.sendCommand({PR_STOP, 0});
       String spath = "/www/";
-      if(filename=="playlist.csv" || filename=="wifi.csv") spath = "/data/";
+      if(filename=="playlist.csv" || filename=="wifi.csv" || filename=="ircodes.csv") spath = "/data/";
       request->_tempFile = SPIFFS.open(spath + filename , "w");
     }
     if (len) {
@@ -1076,6 +1034,16 @@ void handleUpload(AsyncWebServerRequest *request, String filename, size_t index,
     if (final) {
       request->_tempFile.close();
       if(filename=="playlist.csv") config.indexPlaylist();
+      #if IR_PIN!=255
+      if(filename=="ircodes.csv") {
+        if(config.importIR()) {
+          Serial.println("IR codes imported from ircodes.csv");
+        } else {
+          Serial.println("IR import failed or no valid codes found");
+        }
+        SPIFFS.remove(IR_CSV_PATH);
+      }
+      #endif
     }
   }
 }
@@ -1127,21 +1095,57 @@ void handleNotFound(AsyncWebServerRequest * request) {
   if(request->url()=="/emergency") { request->send_P(200, "text/html", emergency_form); return; }
   if(request->method() == HTTP_POST && request->url()=="/webboard" && config.emptyFS) { request->redirect("/"); ESP.restart(); return; }
   if (request->method() == HTTP_GET) {
+//DLNA mod
+#ifdef USE_DLNA
+  if (request->method() == HTTP_GET &&
+      request->url().startsWith("/data/dlna_")) {
+
+    String path = request->url();
+    Serial.printf("[DLNA][HTTP] GET %s\n", path.c_str());
+
+    if (!SPIFFS.exists(path)) {
+      request->send(404, "text/plain", "DLNA file not found");
+      return;
+    }
+
+    String type = "text/plain";
+    if (path.endsWith(".json")) type = "application/json";
+    else if (path.endsWith(".csv")) type = "text/plain";
+
+    request->send(SPIFFS, path, type);
+    return;
+  }
+#endif
     DBGVB("[%s] client ip=%s request of %s", __func__, config.ipToStr(request->client()->remoteIP()), request->url().c_str());
     if (strcmp(request->url().c_str(), PLAYLIST_PATH) == 0 || 
         strcmp(request->url().c_str(), SSIDS_PATH) == 0 || 
         strcmp(request->url().c_str(), INDEX_PATH) == 0 || 
         strcmp(request->url().c_str(), TMP_PATH) == 0 || 
         strcmp(request->url().c_str(), PLAYLIST_SD_PATH) == 0 || 
-        strcmp(request->url().c_str(), INDEX_SD_PATH) == 0) {
+        strcmp(request->url().c_str(), INDEX_SD_PATH) == 0
+#ifdef USE_DLNA  //DLNA mod
+        || strcmp(request->url().c_str(), PLAYLIST_DLNA_PATH) == 0
+        || strcmp(request->url().c_str(), INDEX_DLNA_PATH) == 0
+#endif
+       ) {
 #ifdef MQTT_ROOT_TOPIC
       if (strcmp(request->url().c_str(), PLAYLIST_PATH) == 0) while (mqttplaylistblock) vTaskDelay(5);
 #endif
-      if(strcmp(request->url().c_str(), PLAYLIST_PATH) == 0 && config.getMode()==PM_SDCARD){
+     /* if(strcmp(request->url().c_str(), PLAYLIST_PATH) == 0 && config.getMode()==PM_SDCARD){
         netserver.chunkedHtmlPage("application/octet-stream", request, PLAYLIST_SD_PATH);
       }else{
         netserver.chunkedHtmlPage("application/octet-stream", request, request->url().c_str());
-      }
+      }*/
+  if (strcmp(request->url().c_str(), PLAYLIST_PATH) == 0) {
+    netserver.chunkedHtmlPage("application/octet-stream", request, REAL_PLAYL);  //DLNA mod
+    return;
+  }
+
+  if (strcmp(request->url().c_str(), INDEX_PATH) == 0) {
+    netserver.chunkedHtmlPage("application/octet-stream", request, REAL_INDEX);  //DLNA mod
+    return;
+  }
+  netserver.chunkedHtmlPage("application/octet-stream", request, request->url().c_str());
       return;
     }// if (strcmp(request->url().c_str(), PLAYLIST_PATH) == 0 || 
   }// if (request->method() == HTTP_GET)
@@ -1173,8 +1177,21 @@ void handleNotFound(AsyncWebServerRequest * request) {
     request->send(200, "image/x-icon", "data:,");
     return;
   }
-  if (request->url() == "/variables.js") {
-    sprintf (netserver.nsBuf, "var yoVersion='%s';\nvar formAction='%s';\nvar playMode='%s';\n", YOVERSION, (network.status == CONNECTED && !config.emptyFS)?"webboard":"", (network.status == CONNECTED)?"player":"ap");
+  if (request->url() == "/variables.js") {  //DLNA mod
+    snprintf(netserver.nsBuf, sizeof(netserver.nsBuf),
+      "var yoVersion='%s';\n"
+      "var formAction='%s';\n"
+      "var playMode='%s';\n"
+      "var dlnaSupported=%d;\n",
+      YOVERSION,
+      (network.status == CONNECTED && !config.emptyFS) ? "webboard" : "",
+      (network.status == CONNECTED) ? "player" : "ap",
+    #ifdef USE_DLNA
+      1
+    #else
+      0
+    #endif
+    );
     request->send(200, "text/html", netserver.nsBuf);
     return;
   }

@@ -18,10 +18,15 @@ QueueHandle_t playerQueue;
 
 #if VS1053_CS!=255 && !I2S_INTERNAL
   #if VS_HSPI
-    Player::Player(): Audio(VS1053_CS, VS1053_DCS, VS1053_DREQ, &SPI2) {}
+    Player::Player(): Audio(VS1053_CS, VS1053_DCS, VS1053_DREQ, &SPI2),
+                      pendingPlayStation(-1),
+                      pendingPlayAt(0) {}
   #else
-    Player::Player(): Audio(VS1053_CS, VS1053_DCS, VS1053_DREQ, &SPI) {}
+    Player::Player(): Audio(VS1053_CS, VS1053_DCS, VS1053_DREQ, &SPI),
+                      pendingPlayStation(-1),
+                      pendingPlayAt(0) {}
   #endif
+
   void ResetChip(){
     pinMode(VS1053_RST, OUTPUT);
     digitalWrite(VS1053_RST, LOW);
@@ -29,12 +34,20 @@ QueueHandle_t playerQueue;
     digitalWrite(VS1053_RST, HIGH);
     delay(100);
   }
+
 #else
+
   #if !I2S_INTERNAL
-    Player::Player() {}
+    Player::Player() :
+      pendingPlayStation(-1),
+      pendingPlayAt(0) {}
   #else
-    Player::Player(): Audio(true, I2S_DAC_CHANNEL_BOTH_EN)  {}
+    Player::Player() :
+      Audio(true, I2S_DAC_CHANNEL_BOTH_EN),
+      pendingPlayStation(-1),
+      pendingPlayAt(0) {}
   #endif
+
 #endif
 
 void Player::init() {
@@ -42,7 +55,7 @@ void Player::init() {
   playerQueue=NULL;
   _resumeFilePos = 0;
   _hasError=false;
-  playerQueue = xQueueCreate( 5, sizeof( playerRequestParams_t ) );
+  playerQueue = xQueueCreate( 8, sizeof( playerRequestParams_t ) ); //volt 5
   setOutputPins(false);
   delay(50);
 #ifdef MQTT_ROOT_TOPIC
@@ -137,7 +150,11 @@ void Player::setError(const char *e){
 
 void Player::_stop(bool alreadyStopped){
   log_i("%s called", __func__);
-  if(config.getMode()==PM_SDCARD && !alreadyStopped) config.sdResumePos = player.getAudioFilePosition();
+  //if(config.getMode()==PM_SDCARD && !alreadyStopped) config.sdResumePos = player.getAudioFilePosition();
+  if (config.getMode() == PM_SDCARD && !alreadyStopped) {
+    config.sdResumePos = player.getAudioFilePosition();
+    config.stopedSdStationId = config.lastStation();
+  }
   _status = STOPPED;
   setOutputPins(false);
   if(!_hasError) config.setTitle((display.mode()==LOST || display.mode()==UPDATING)?"":LANG::const_PlStopped);
@@ -180,17 +197,43 @@ void resetPlayer(){
   #define PL_QUEUE_TICKS_ST 15
 #endif
 void Player::loop() {
+if (pendingPlayStation >= 0 && millis() >= pendingPlayAt) {
+  int st = pendingPlayStation;
+  pendingPlayStation = -1;
+
+  Serial.printf("[Deferred PLAY safe] %d\n", st);
+  sendCommand({PR_PLAY, st});
+}
+
   if(playerQueue==NULL) return;
   playerRequestParams_t requestP;
   if(xQueueReceive(playerQueue, &requestP, isRunning()?PL_QUEUE_TICKS:PL_QUEUE_TICKS_ST)){
     switch (requestP.type){
       case PR_STOP: _stop(); break;
       case PR_PLAY: {
-        if (requestP.payload>0) {
-          config.setLastStation((uint16_t)requestP.payload);
+        uint16_t st = (uint16_t)abs(requestP.payload);
+
+#ifdef USE_DLNA
+        if (config.store.playlistSource == PL_SRC_DLNA) {
+          config.store.lastDlnaStation = st;
+          config.saveValue(&config.store.lastDlnaStation, (uint16_t)st);
+          config.sdResumePos = 0;
+          config.saveValue(&config.store.lastPlayedSource, (uint8_t)PL_SRC_DLNA);
+          _play(st);
+          netserver.requestOnChange(GETINDEX, 0);
+          break;
         }
-        _play((uint16_t)abs(requestP.payload)); 
-        if (player_on_station_change) player_on_station_change(); 
+#endif
+
+        // ==== EREDETI VISSELKEDÉS (WEB / SD) ====
+        if (requestP.payload > 0) {
+          config.setLastStation(st);
+        }
+#ifdef USE_DLNA
+        config.saveValue(&config.store.lastPlayedSource, (uint8_t)PL_SRC_WEB);
+#endif
+        _play(st);
+        if (player_on_station_change) player_on_station_change();
         pm.on_station_change();
         break;
       }
@@ -215,7 +258,7 @@ void Player::loop() {
       }
       #endif
       case PR_VUTONUS: {
-        if(config.vuThreshold>10) config.vuThreshold -=10;
+        if(config.vuRefLevel>10) config.vuRefLevel -=10;
         break;
       }
       case PR_BURL: {
@@ -226,14 +269,72 @@ void Player::loop() {
       #endif
         break;
       }
-          
+      case PR_SWITCH_PLAYLIST: {
+      #ifdef USE_DLNA
+        // Switch playlist source (payload: 0=WEB, 1=DLNA, 2=SD)
+        if(requestP.payload == 0) {
+          // Switch to WEB playlist
+          config.store.playlistSource = PL_SRC_WEB;
+          config.saveValue(&config.store.playlistSource, (uint8_t)PL_SRC_WEB);
+          config.saveValue(&config.store.lastPlayedSource, (uint8_t)PL_SRC_WEB);
+          config.saveValue(&config.store.play_mode, (uint8_t)PM_WEB);
+          telnet.print("##INFO#:\tSwitched to web playlist\n");
+          // Stop current playback and switch to last web station
+          if(isRunning()) {
+            _stop();
+          }
+          // Optionally auto-play last web station
+          // sendCommand({PR_PLAY, config.store.lastStation});
+        } else if(requestP.payload == 1) {
+          // Switch to DLNA playlist
+          config.store.playlistSource = PL_SRC_DLNA;
+          config.saveValue(&config.store.playlistSource, (uint8_t)PL_SRC_DLNA);
+          config.saveValue(&config.store.lastPlayedSource, (uint8_t)PL_SRC_DLNA);
+          config.saveValue(&config.store.play_mode, (uint8_t)PM_WEB);
+          telnet.print("##INFO#:\tSwitched to DLNA playlist\n");
+          if(isRunning()) {
+            _stop();
+          }
+        } else if(requestP.payload == 2) {
+          // Switch to SD card
+#ifdef USE_SD
+          if(SDC_CS != 255 && sdman.cardPresent()) {
+            config.store.playlistSource = PL_SRC_WEB; // SD uses WEB source internally
+            config.saveValue(&config.store.playlistSource, (uint8_t)PL_SRC_WEB);
+            config.saveValue(&config.store.lastPlayedSource, (uint8_t)PL_SRC_WEB);
+            config.saveValue(&config.store.play_mode, (uint8_t)PM_SDCARD);
+            telnet.print("##INFO#:\tSwitched to SD card\n");
+            if(isRunning()) {
+              _stop();
+            }
+          } else {
+            telnet.print("##ERROR#:\tSD card not available\n");
+          }
+#endif
+        }
+      #endif
+        break;
+      }
+
       default: break;
     }
   }
   checkAutoStartStop();   /* ----- Auto On-Off Timer ----- */
   Audio::loop();
 
-  if(!isRunning() && _status==PLAYING) _stop(true);
+#ifdef USE_SD
+if (
+  config.getMode() == PM_SDCARD &&
+  !isRunning() &&
+  _status == PLAYING &&
+  player.getAudioFilePosition() == 0
+) {
+  Serial.println("[SD] EOF -> next()");
+  next();
+  return;
+}
+#endif
+
   if(_volTimer){
     if((millis()-_volTicks)>3000){
       config.saveVolume();
@@ -268,13 +369,23 @@ void Player::_play(uint16_t stationId) {
   _loadVol(config.store.volume);
   
   bool isConnected = false;
-  if(config.getMode()==PM_SDCARD && SDC_CS!=255){
-    isConnected=connecttoFS(sdman,config.station.url,config.sdResumePos==0?_resumeFilePos:config.sdResumePos-player.sd_min);
-  }else {
-    config.saveValue(&config.store.play_mode, static_cast<uint8_t>(PM_WEB));
+  if (config.getMode() == PM_SDCARD && SDC_CS != 255) {
+    // A connecttoFS NEM támogat start offsetet SD-n → -1, indítás pozícionálás nélkül.
+    isConnected = connecttoFS(sdman, config.station.url, -1);
+  } else {
+#ifdef USE_DLNA //DLNA mod
+  // DLNA is WEB engine, de nem írjuk felül a mode-ot
+    if (config.store.playlistSource != PL_SRC_DLNA)
+#endif
+    {
+      config.saveValue(&config.store.play_mode,
+                       static_cast<uint8_t>(PM_WEB));
+    }
   }
-  connproc = false;
-  if(config.getMode()==PM_WEB) isConnected=connecttohost(config.station.url);
+  if (config.getMode() == PM_WEB) {
+    isConnected = connecttohost(config.station.url);
+  }
+
   connproc = true;
   if(isConnected){
     _status = PLAYING;
@@ -285,6 +396,17 @@ void Player::_play(uint16_t stationId) {
   }else{
     telnet.printf("##ERROR#:\tError connecting to %.128s\n", config.station.url);
     snprintf(config.tmpBuf, sizeof(config.tmpBuf), "Error connecting to %.128s", config.station.url); setError();
+#ifdef USE_DLNA
+    // If DLNA connection failed, fall back to web playlist (similar to SD card behavior)
+    if (config.store.playlistSource == PL_SRC_DLNA) {
+      telnet.print("##INFO#:\tDLNA failed, switching to web playlist\n");
+      config.store.playlistSource = PL_SRC_WEB;
+      config.saveValue(&config.store.playlistSource, (uint8_t)PL_SRC_WEB);
+      config.saveValue(&config.store.lastPlayedSource, (uint8_t)PL_SRC_WEB);
+      // Optionally reload playlist or switch to last known good web station
+      // config.setLastStation(config.store.lastStation);
+    }
+#endif
     _stop(true);
   };
 }
@@ -317,19 +439,39 @@ void Player::browseUrl(){
 
 void Player::prev() {
   uint16_t lastStation = config.lastStation();
-  if(config.getMode()==PM_WEB || !config.store.sdsnuffle){
-    if (lastStation == 1) config.lastStation(config.playlistLength()); else config.lastStation(lastStation-1);
+  if (config.getMode() != PM_SDCARD) {
+    // WEB + DLNA: always sequential wrap
+    if (lastStation <= 1) config.lastStation(config.playlistLength());
+    else config.lastStation(lastStation - 1);
+  } else {
+    // SD: sequential unless snuffle enabled (SD-only feature)
+    if (!config.store.sdsnuffle) {
+      if (lastStation <= 1) config.lastStation(config.playlistLength());
+      else config.lastStation(lastStation - 1);
+    } else {
+      config.lastStation(random(1, config.playlistLength() + 1));
+    }
   }
+  config.stopedSdStationId = -1;  // Reseteli a seek hez mentett SD fájl sorszámát.
   sendCommand({PR_PLAY, config.lastStation()});
 }
 
 void Player::next() {
   uint16_t lastStation = config.lastStation();
-  if(config.getMode()==PM_WEB || !config.store.sdsnuffle){
-    if (lastStation == config.playlistLength()) config.lastStation(1); else config.lastStation(lastStation+1);
-  }else{
-    config.lastStation(random(1, config.playlistLength()));
+  if (config.getMode() != PM_SDCARD) {
+    // WEB + DLNA: always sequential wrap
+    if (lastStation >= config.playlistLength()) config.lastStation(1);
+    else config.lastStation(lastStation + 1);
+  } else {
+    // SD: sequential unless snuffle enabled
+    if (!config.store.sdsnuffle) {
+      if (lastStation >= config.playlistLength()) config.lastStation(1);
+      else config.lastStation(lastStation + 1);
+    } else {
+      config.lastStation(random(1, config.playlistLength() + 1));
+    }
   }
+  config.stopedSdStationId = -1;  // Reseteli a seek hez mentett SD fájl sorszámát.
   sendCommand({PR_PLAY, config.lastStation()});
 }
 
@@ -367,3 +509,10 @@ void Player::setVol(uint8_t volume) {
   _volTimer = true;
   player.sendCommand({PR_VOL, volume});
 }
+
+#ifdef USE_DLNA
+void Player::switchToWebPlaylist() {
+  sendCommand({PR_SWITCH_PLAYLIST, 0});  // 0 = PL_SRC_WEB
+}
+#endif
+

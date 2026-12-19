@@ -58,6 +58,7 @@ The connection tables are located here https://github.com/e2002/yoradio#connecti
 #define DSP_GC9A01      29    // 240x240  1.28' https://aliexpress.com/item/1005004069703494.html?sku_id=12000029869654615
 #define DSP_NV3041A     30    // 480x272  4.3'  https://aliexpress.com/item/1005006729657546.html
 #define DSP_GC9A01_I80  31    // 240x240  1.28' https://aliexpress.com/item/1005004069703494.html?sku_id=12000029869654615
+#define DSP_NV3007_142  32    // 428x142  2.79' NV3007
 #define DSP_CUSTOM      101   // your display
 
 #ifndef DSP_MODEL
@@ -215,6 +216,7 @@ The connection tables are located here https://github.com/e2002/yoradio#connecti
 #define TS_MODEL_XPT2046        1
 #define TS_MODEL_GT911          2
 #define TS_MODEL_CST816         3
+#define TS_MODEL_FT6X36         4
 
 #ifndef TS_MODEL
   #define TS_MODEL              TS_MODEL_UNDEFINED
@@ -308,6 +310,9 @@ The connection tables are located here https://github.com/e2002/yoradio#connecti
 #ifndef BRIGHTNESS_PIN
   #define BRIGHTNESS_PIN 255   // BRIGHTNESS Pin
 #endif
+#ifndef BRIGHTNESS_INVERTED
+  #define BRIGHTNESS_INVERTED false  // true for active-low backlight control
+#endif
 #ifndef PLAYER_FORCE_MONO
   #define PLAYER_FORCE_MONO      false  // mono option - false stereo, true mono
 #endif
@@ -317,8 +322,11 @@ The connection tables are located here https://github.com/e2002/yoradio#connecti
 #ifndef ROTATE_90
   #define ROTATE_90         false  // Optional 90 degree rotation for square displays
 #endif
-#ifndef WAKE_PIN
-  #define WAKE_PIN      255   // Wake Pin (for manual wakeup from sleep mode. can match with BTN_XXXX, ENC_BTNB, ENC2_BTNB.  must be one of: 0,2,4,12,13,14,15,25,26,27,32,33,34,35,36,39)
+#ifndef WAKE_PIN1
+  #define WAKE_PIN1     255   // Wake Pin 1 (for manual wakeup from sleep mode. can match with BTN_XXXX, ENC_BTNB, ENC2_BTNB. Only RTC GPIO: GPIO0-GPIO21)
+#endif
+#ifndef WAKE_PIN2
+  #define WAKE_PIN2     255   // Wake Pin 2 (for IR remote wakeup. Only RTC GPIO: GPIO0-GPIO21)
 #endif
 #ifndef LIGHT_SENSOR
   #define LIGHT_SENSOR  255   // Light sensor
@@ -353,6 +361,9 @@ The connection tables are located here https://github.com/e2002/yoradio#connecti
 #ifndef BITRATE_FULL
   #define BITRATE_FULL     true   // display bitreta badget
 #endif
+#ifndef STATION_WIDGETS
+  #define STATION_WIDGETS  true   // display station number and play mode widgets in meta row
+#endif
 #ifndef SD_AUTOPLAY
   #define SD_AUTOPLAY      true   // auto play from SD card when inserted
 #endif
@@ -381,6 +392,12 @@ The connection tables are located here https://github.com/e2002/yoradio#connecti
 #endif
 #ifndef IR_BUFSIZE
   #define IR_BUFSIZE            128
+#endif
+#ifndef IR_WAKE_MIN_PULSES
+#define IR_WAKE_MIN_PULSES 130
+#endif
+#ifndef IR_WAKE_CHECK_TIME
+#define IR_WAKE_CHECK_TIME 200   // ms
 #endif
 
 /*        THEMES                                 */
@@ -484,10 +501,16 @@ The connection tables are located here https://github.com/e2002/yoradio#connecti
 
 #define EN  1
 #define RU  2
-#define HU  3
-#define PL  4
-#define NL  5
-#define EL  6
+#define HU  3  // Módosítás plussz sor "multi_language"
+#define PL  4  // Módosítás plussz sor "multi_language"
+#define LANG_NL  5  // Módosítás plussz sor "multi_language"
+#define GR  6  // Módosítás plussz sor Görög "multi_language"
+#define CZ  7  // Módosítás plussz sor "multi_language"
+#define SK  8  // Módosítás plussz sor "multi_language"
+#define UA  9
+#define DE  10
+#define LANG_IT  11
+#define LANG_RO  12
 #ifndef L10N_LANGUAGE
   #define L10N_LANGUAGE EN
 #endif
@@ -527,7 +550,7 @@ The connection tables are located here https://github.com/e2002/yoradio#connecti
   #define WATCHDOG_TASK_SIZE    1024*6
 #endif
 #ifndef WATCHDOG_TASK_PRIORITY
-  #define WATCHDOG_TASK_PRIORITY    3
+  #define WATCHDOG_TASK_PRIORITY    2   // volt: 3
 #endif
 #ifndef WATCHDOG_TASK_CORE_ID
   #define WATCHDOG_TASK_CORE_ID    1

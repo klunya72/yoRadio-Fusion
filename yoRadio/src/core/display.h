@@ -10,6 +10,9 @@
 class ScrollWidget;
 class PlayListWidget;
 class BitrateWidget;
+class StationNumWidget;
+class PlayModeWidget;
+class StatusWidget;
 class FillWidget;
 class SliderWidget;
 class Pager;
@@ -19,6 +22,7 @@ class NumWidget;
 class ClockWidget;
 class DateWidget;
 class TextWidget;
+class WeatherIconWidget;
     
 class Display {
   public:
@@ -39,6 +43,9 @@ class Display {
     void flip();
     void invert();
     void requestReconfigure();
+    void setSpeechActive(bool v);
+    void setBlfadeActive(bool v);
+    void setLstripActive(bool v);
     bool deepsleep();
     void wakeup();
     void setContrast();
@@ -50,6 +57,11 @@ class Display {
     ScrollWidget *_meta, *_title1, *_plcurrent, *_weather, *_title2;
     PlayListWidget *_plwidget;
     BitrateWidget *_fullbitrate;
+    StationNumWidget *_stationNum = nullptr;
+    PlayModeWidget   *_playMode   = nullptr;
+    StatusWidget     *_speechWidget = nullptr;
+    StatusWidget     *_blfadeWidget = nullptr;
+    StatusWidget     *_lstripWidget = nullptr;
     FillWidget *_metabackground, *_plbackground;
     SliderWidget *_volbar, *_heapbar;
     Pager *_pager;
@@ -60,6 +72,7 @@ class Display {
     NumWidget *_nums;
     ClockWidget *_clock;
     DateWidget *_date;
+    WeatherIconWidget *_weatherIcon = nullptr;
     Page *_boot;
     TextWidget *_bootstring, *_volip, *_voltxt, *_rssi, *_bitrate;
     bool _locked = false;
@@ -70,6 +83,7 @@ class Display {
     void _drawPlaylist();
     void _volume();
     void _title();
+    void _utf8_clean(char *s);  //"módosítás"
     void _station();
     void _drawNextStationNum(uint16_t num);
     void _createDspTask();

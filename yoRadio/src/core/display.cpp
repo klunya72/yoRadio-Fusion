@@ -45,6 +45,13 @@ Nextion nextion;
 #define SAVER_Y_MIN TFT_FRAMEWDT
 #endif
 
+#ifndef BOOT_PRG_COLOR
+  #define BOOT_PRG_COLOR 0xFFFF
+#endif
+#ifndef BOOT_TXT_COLOR
+  #define BOOT_TXT_COLOR 0xFFFF
+#endif
+
 QueueHandle_t displayQueue;
 
 static void loopDspTask(void * pvParameters){
@@ -79,7 +86,7 @@ DspCore dsp;
 Page *pages[] = { new Page(), new Page(), new Page(), new Page() };
 
 #if !((DSP_MODEL==DSP_ST7735 && DTYPE==INITR_BLACKTAB) || DSP_MODEL==DSP_ST7789 || DSP_MODEL==DSP_ST7796 || DSP_MODEL==DSP_ILI9488 \
- || DSP_MODEL==DSP_ILI9486 || DSP_MODEL==DSP_ILI9341 || DSP_MODEL==DSP_ILI9225 || DSP_MODEL==DSP_ST7789_170 || DSP_MODEL==DSP_NV3041A)
+ || DSP_MODEL==DSP_ILI9486 || DSP_MODEL==DSP_ILI9341 || DSP_MODEL==DSP_ILI9225 || DSP_MODEL==DSP_ST7789_170 || DSP_MODEL==DSP_ST7789_240 || DSP_MODEL==DSP_NV3041A || DSP_MODEL==DSP_NV3007_142)
   #undef  BITRATE_FULL
   #define BITRATE_FULL     false
 #endif
@@ -133,7 +140,11 @@ void Display::init() {
 
 uint16_t Display::width(){ return dsp.width(); }
 uint16_t Display::height(){ return dsp.height(); }
-#if TIME_SIZE>19
+#if (TIME_SIZE > 19) && (DSP_MODEL != DSP_ST7735)
+
+  #undef BOOT_PRG_COLOR
+  #undef BOOT_TXT_COLOR
+  
   #if DSP_MODEL==DSP_SSD1322
     #define BOOT_PRG_COLOR    WHITE
     #define BOOT_TXT_COLOR    WHITE
@@ -215,6 +226,10 @@ void Display::_buildPager(){
   _nums->init(numConf, 10, false, config.theme.digit, config.theme.background);
   #ifndef HIDE_WEATHER
     _weather = new ScrollWidget("\007", weatherConf, config.theme.weather, config.theme.background);
+   #if DSP_MODEL==DSP_ILI9488 || DSP_MODEL==DSP_ILI9486 || DSP_MODEL==DSP_NV3041A || DSP_MODEL==DSP_ST7796 || DSP_MODEL==DSP_ILI9341 || DSP_MODEL==DSP_ST7789 || DSP_MODEL==DSP_ST7789_170
+    _weatherIcon  = new WeatherIconWidget();
+    _weatherIcon->init(getWeatherIconConf(), config.theme.background);
+   #endif
   #endif
   
   if(_volbar)   _footer->addWidget( _volbar);
@@ -228,6 +243,15 @@ void Display::_buildPager(){
   pages[PG_PLAYER]->addWidget(_title1);
   if(_title2) pages[PG_PLAYER]->addWidget(_title2);
   if(_weather) pages[PG_PLAYER]->addWidget(_weather);
+  #if DSP_MODEL==DSP_ILI9488 || DSP_MODEL==DSP_ILI9486 || DSP_MODEL==DSP_NV3041A || DSP_MODEL==DSP_ST7796 || DSP_MODEL==DSP_ST7789  || DSP_MODEL==DSP_ILI9341
+  // Minden layouton legyen weather ikon
+    if (_weatherIcon) pages[PG_PLAYER]->addWidget(_weatherIcon);
+  #elif DSP_MODEL==DSP_ST7789_170
+  // Csak nem-Default layouton legyen weather ikon
+    if (_weatherIcon && config.store.vuLayout != 0) {
+      pages[PG_PLAYER]->addWidget(_weatherIcon);
+    }
+  #endif
   #if BITRATE_FULL
     _fullbitrate = new BitrateWidget(getfullbitrateConf(), config.theme.bitrate, config.theme.background);
     pages[PG_PLAYER]->addWidget( _fullbitrate);
@@ -235,11 +259,30 @@ void Display::_buildPager(){
     _bitrate = new TextWidget(bitrateConf, 30, false, config.theme.bitrate, config.theme.background);
     pages[PG_PLAYER]->addWidget( _bitrate);
   #endif
+  // Állomás sorszám és lejátszás mód widgetek (meta sor bal/jobb oldala)
+  #if STATION_WIDGETS
+   #if DSP_MODEL!=DSP_ST7735 && DSP_MODEL!=DSP_ST7789_240 && DSP_MODEL!=DSP_GC9A01 && DSP_MODEL!=DSP_GC9A01A && DSP_MODEL!=DSP_GC9A01_I80
+    _stationNum = new StationNumWidget(getstationNumConf(), config.theme.div, config.theme.background);
+    pages[PG_PLAYER]->addWidget(_stationNum);
+    _playMode   = new PlayModeWidget(getplayModeConf(), config.theme.div, config.theme.background);
+    pages[PG_PLAYER]->addWidget(_playMode);
+   #endif 
+  #endif
+  #if DSP_MODEL==DSP_ILI9488 || DSP_MODEL==DSP_ILI9486 || DSP_MODEL==DSP_NV3041A || DSP_MODEL==DSP_ST7796
+    _speechWidget = new StatusWidget(getstatusConf(0), "TTS", config.theme.bitrate, config.theme.clockbg);
+    pages[PG_PLAYER]->addWidget(_speechWidget);
+    _blfadeWidget = new StatusWidget(getstatusConf(1), "FADE", config.theme.bitrate, config.theme.clockbg);
+    pages[PG_PLAYER]->addWidget(_blfadeWidget);
+    #ifdef USE_LEDSTRIP_PLUGIN
+    _lstripWidget = new StatusWidget(getstatusConf(2), "RGB", config.theme.bitrate, config.theme.clockbg);
+    pages[PG_PLAYER]->addWidget(_lstripWidget);
+    #endif
+  #endif
   if(_vuwidget) pages[PG_PLAYER]->addWidget( _vuwidget);
   pages[PG_PLAYER]->addWidget(_clock);
   pages[PG_SCREENSAVER]->addWidget(_clock);
   pages[PG_PLAYER]->addWidget(_date);
-  #if DSP_MODEL==DSP_ILI9488 || DSP_MODEL==DSP_ILI9486 || DSP_MODEL==DSP_NV3041A
+  #if DSP_MODEL==DSP_ILI9488 || DSP_MODEL==DSP_ILI9486 || DSP_MODEL==DSP_NV3041A || DSP_MODEL==DSP_ST7796
   pages[PG_SCREENSAVER]->addWidget(_date);
   #endif
   pages[PG_PLAYER]->addPage(_footer);
@@ -274,8 +317,17 @@ void Display::_apScreen() {
       _boot->addWidget(new FillWidget(metaBGConfInv, config.theme.metafill));
       #endif
     #endif
+
     ScrollWidget *bootTitle = (ScrollWidget*) &_boot->addWidget(new ScrollWidget("*", apTitleConf, config.theme.meta, config.theme.metabg));
     bootTitle->setText("yoRadio AP Mode");
+#if DSP_MODEL == DSP_ST7789_76    
+    { char _buf[50]; snprintf(_buf, sizeof(_buf), "%s : %s", LANG::apNameTxt, apSsid);
+      TextWidget *apname = (TextWidget*) &_boot->addWidget(new TextWidget(apNameConf, 50, false, config.theme.clock, config.theme.background));
+      apname->setText(_buf); }
+    { char _buf[50]; snprintf(_buf, sizeof(_buf), "%s : %s", LANG::apPassTxt, apPassword);
+      TextWidget *appass = (TextWidget*) &_boot->addWidget(new TextWidget(apPassConf, 50, false, config.theme.clock, config.theme.background));
+      appass->setText(_buf); }
+#else
     TextWidget *apname = (TextWidget*) &_boot->addWidget(new TextWidget(apNameConf, 30, false, config.theme.title1, config.theme.background));
     apname->setText(LANG::apNameTxt);
     TextWidget *apname2 = (TextWidget*) &_boot->addWidget(new TextWidget(apName2Conf, 30, false, config.theme.clock, config.theme.background));
@@ -284,6 +336,7 @@ void Display::_apScreen() {
     appass->setText(LANG::apPassTxt);
     TextWidget *appass2 = (TextWidget*) &_boot->addWidget(new TextWidget(apPass2Conf, 30, false, config.theme.clock, config.theme.background));
     appass2->setText(apPassword);
+#endif
     ScrollWidget *bootSett = (ScrollWidget*) &_boot->addWidget(new ScrollWidget("*", apSettConf, config.theme.title2, config.theme.background));
     bootSett->setText(config.ipToStr(WiFi.softAPIP()), LANG::apSettFmt);
     _pager->addPage(_boot);
@@ -316,8 +369,12 @@ void Display::_start() {
   
   if(_heapbar)  _heapbar->lock(!config.store.audioinfo);
   
-  if(_weather)  _weather->lock(!config.store.showweather);
-  if(_weather && config.store.showweather)  _weather->setText(LANG::const_getWeather);
+  bool hideWeather = !config.store.showweather;
+  #if DSP_MODEL==DSP_ST7735
+    hideWeather = hideWeather || player.isRunning();
+  #endif
+  if(_weather) _weather->lock(hideWeather);
+  if(_weather && !hideWeather) _weather->setText(LANG::const_getWeather);
 
   if(_vuwidget) _vuwidget->lock();
   if(_rssi)     _setRSSI(WiFi.RSSI());
@@ -334,6 +391,9 @@ void Display::_start() {
   _station();
 //  _refreshWeatherUI();
   _time(false);
+  if (_speechWidget) _speechWidget->setStat(config.store.ttsEnabled  != 0);
+  if (_blfadeWidget) _blfadeWidget->setStat(config.store.blDimEnable != 0);
+  if (_lstripWidget) _lstripWidget->setStat(config.store.lsEnabled   != 0);
   _bootStep = 2;
   pm.on_display_player();
 }
@@ -379,9 +439,22 @@ if (newmode == _mode ||
     #endif
     _meta->setAlign(metaConf.widget.align);
     _meta->setText(config.station.name);
+    #if STATION_WIDGETS
+    if (_stationNum) _stationNum->setNum(config.lastStation());
+    if (_playMode) {
+      uint8_t _pm = config.getMode();
+      #ifdef USE_DLNA
+      if (_pm == PM_WEB && config.store.playlistSource == PL_SRC_DLNA) _pm = 2;
+      #endif
+      _playMode->setMode(_pm);
+    }
+    #endif
     _nums->setText("");
     config.isScreensaver = false;
     _pager->setPage( pages[PG_PLAYER]);
+    if (_speechWidget) _speechWidget->setStat(config.store.ttsEnabled  != 0);
+    if (_blfadeWidget) _blfadeWidget->setStat(config.store.blDimEnable != 0);
+    if (_lstripWidget) _lstripWidget->setStat(config.store.lsEnabled   != 0);
     config.setDspOn(config.store.dspon, false);
     pm.on_display_player();
 //    _kickWeatherRefresh();
@@ -397,7 +470,7 @@ if (newmode == _mode ||
     }
     if (_date) {
         auto dc = getDateConf();
-        _date->moveTo({ dc.widget.left, dc.widget.top, dc.width });
+        _date->moveTo({ dc.widget.left, dc.widget.top, (int16_t)dc.width });
     }
     if (newmode == SCREENBLANK) {
       //dsp.clearClock();
@@ -442,9 +515,14 @@ void Display::resetQueue(){
 }
 
 void Display::_drawPlaylist() {
-  //dsp.drawPlaylist(currentPlItem);
   _plwidget->drawPlaylist(currentPlItem);
-  timekeeper.waitAndReturnPlayer(5);  //original value = 30
+
+  uint8_t stations_list_return_time = config.store.stationsListReturnTime;
+
+  if (stations_list_return_time < 2) stations_list_return_time = 2;
+  if (stations_list_return_time > 30) stations_list_return_time = 30;
+
+  timekeeper.waitAndReturnPlayer(stations_list_return_time);
 }
 
 void Display::_drawNextStationNum(uint16_t num) {
@@ -465,6 +543,18 @@ void Display::putRequest(displayRequestType_e type, int payload){
 }
 
 void Display::_layoutChange(bool played){
+  #if DSP_MODEL==DSP_ST7735
+    // The compact ST7735 layout shares one row between title2 and weather.
+    // During playback title2 owns the row; weather returns after playback.
+    if (_weather) {
+      if (played || !config.store.showweather) {
+        if (!_weather->locked()) _weather->lock();
+      } else {
+        _weather->unlock();
+      }
+    }
+  #endif
+
   if (config.store.vumeter) {
     if (played) {
       if (_vuwidget) _vuwidget->unlock();
@@ -513,6 +603,15 @@ void Display::_layoutChange(bool played){
       }
     }
   }
+
+  #if DSP_MODEL==DSP_ST7735
+    if (_weather && !played && config.store.showweather) {
+      if (timekeeper.weatherBuf && timekeeper.weatherBuf[0] != '\0')
+        _weather->setText(timekeeper.weatherBuf);
+      else
+        _weather->setText(LANG::const_getWeather);
+    }
+  #endif
 }
 
 
@@ -523,6 +622,7 @@ void Display::loop() {
     return;
   }
   if(displayQueue==NULL || _locked) return;
+
   _pager->loop();
 #ifdef USE_NEXTION
   nextion.loop();
@@ -570,7 +670,11 @@ void Display::loop() {
           break;
         }
         case SHOWWEATHER: {
-          if(_weather) _weather->lock(!config.store.showweather);
+          bool hideWeather = !config.store.showweather;
+          #if DSP_MODEL==DSP_ST7735
+            hideWeather = hideWeather || player.isRunning();
+          #endif
+          if(_weather) _weather->lock(hideWeather);
           if(!config.store.showweather){
             /*#ifndef HIDE_IP
             if(_volip) _volip->setText(config.ipToStr(WiFi.localIP()), iptxtFmt);
@@ -580,14 +684,24 @@ void Display::loop() {
                 if(_volip) _volip->setText(config.ipToStr(WiFi.localIP()), iptxtFmt);
               #endif
             #endif
-          }else{
+          }else if(!hideWeather){
             if(_weather) _weather->setText(LANG::const_getWeather);
 //            _kickWeatherRefresh();
           }
           break;
         }
         case NEWWEATHER: {
-          if(_weather && timekeeper.weatherBuf) _weather->setText(timekeeper.weatherBuf);
+          #if DSP_MODEL==DSP_ST7735
+            if(_weather && !player.isRunning() && timekeeper.weatherBuf)
+              _weather->setText(timekeeper.weatherBuf);
+          #else
+            if(_weather && timekeeper.weatherBuf) _weather->setText(timekeeper.weatherBuf);
+          #endif
+          //strcpy(timekeeper.weatherIcon, "50d"); // teszt 
+          if(_weatherIcon) {
+             _weatherIcon->setIcon(timekeeper.weatherIcon);
+             _weatherIcon->setTemp(timekeeper.tempC);
+          }
           break;
         }
         case BOOTSTRING: {
@@ -656,11 +770,17 @@ void Display::loop() {
           if (_rssi) {
             _setRSSI(WiFi.RSSI());
           }
+          if (_speechWidget) _speechWidget->setStat(config.store.ttsEnabled  != 0);
+          if (_blfadeWidget) _blfadeWidget->setStat(config.store.blDimEnable != 0);
+          if (_lstripWidget) _lstripWidget->setStat(config.store.lsEnabled   != 0);
           _endRebuild();
           _kickWeatherRefresh();
           break;
         }
 
+        case STATUS_SPEECH: if(_speechWidget) _speechWidget->setStat(request.payload != 0); break;
+        case STATUS_BLFADE: if(_blfadeWidget) _blfadeWidget->setStat(request.payload != 0); break;
+        case STATUS_LSTRIP: if(_lstripWidget) _lstripWidget->setStat(request.payload != 0); break;
         default: break;
 
         if (uxQueueMessagesWaiting(displayQueue))
@@ -695,6 +815,17 @@ void Display::_setRSSI(int rssi) {
 void Display::_station() {
   _meta->setAlign(metaConf.widget.align);
   _meta->setText(config.station.name);
+  // Sorszám és mód widget frissítése
+  #if STATION_WIDGETS
+  if (_stationNum) _stationNum->setNum(config.lastStation());
+  if (_playMode) {
+      uint8_t _pm = config.getMode();
+      #ifdef USE_DLNA
+      if (_pm == PM_WEB && config.store.playlistSource == PL_SRC_DLNA) _pm = 2;
+      #endif
+      _playMode->setMode(_pm);
+    }
+  #endif
 /*#ifdef USE_NEXTION
   nextion.newNameset(config.station.name);
   nextion.bitrate(config.station.bitrate);
@@ -710,29 +841,69 @@ char *split(char *str, const char *delim) {
 }
 
 void Display::_title() {
+  // Ha üres a title, de a player fut, essünk vissza az állomásnévre
+  if (strlen(config.station.title) == 0 && player.isRunning()) {
+    strlcpy(config.station.title, config.station.name, sizeof(config.station.title));
+  }
+  
   if (strlen(config.station.title) > 0) {
-    char tmpbuf[strlen(config.station.title)+1];
-    strlcpy(tmpbuf, config.station.title, strlen(config.station.title)+1);
+    char tmpbuf[strlen(config.station.title) + 1];
+    strlcpy(tmpbuf, config.station.title, sizeof(tmpbuf));
+     //Serial.printf("display.cpp -> _title(be) -> tmpbuf %s\r\n", tmpbuf);
+    // <<< FONTOS: hibás UTF-8 takarítása még a split előtt!
+    _utf8_clean(tmpbuf);
+    // Serial.printf("display.cpp -> _title(ki) -> tmpbuf %s\r\n", tmpbuf);
     char *stitle = split(tmpbuf, " - ");
-    if(stitle && _title2){
+    if (stitle && _title2) {
       _title1->setText(tmpbuf);
       _title2->setText(stitle);
-    }else{
+    } else {
       _title1->setText(config.station.title);
-      if(_title2) _title2->setText("");
+      if (_title2) {
+        _title2->setText("");
+      }
     }
-    /*#ifdef USE_NEXTION
-      nextion.newTitle(config.station.title);
-    #endif*/
-    
-  }else{
-    //_title1->setText("");
-    // No StreamTitle available → show station name instead of "Connection"
-    _title1->setText(config.station.name);
-    if(_title2) _title2->setText("");
+  } else {
+    _title1->setText("");
+    if (_title2) {
+      _title2->setText("");
+    }
   }
-  if (player_on_track_change) player_on_track_change();
+  if (player_on_track_change) {
+    player_on_track_change();
+  }
   pm.on_track_change();
+}
+
+void Display::_utf8_clean(char *s)
+{
+    char *in = s;
+    char *out = s;
+
+    while (*in) {
+        unsigned char c = (unsigned char)*in;
+
+        // --- ZERO-WIDTH karakterek kiszűrése ---
+        if (c == 0xE2 && (unsigned char)in[1] == 0x80 &&
+           ((unsigned char)in[2] == 0x8B || 
+            (unsigned char)in[2] == 0x8C || 
+            (unsigned char)in[2] == 0x8D)) {
+            in += 3;
+            continue;
+        }
+
+        // Soft hyphen
+        if (c == 0xC2 && (unsigned char)in[1] == 0xAD) {
+            in += 2;
+            continue;
+        }
+
+        // --- MINDEN UTF-8 maradjon érintetlen ---
+        // Csak másoljuk byte-onként
+        *out++ = *in++;
+    }
+
+    *out = '\0';
 }
 
 void Display::_time(bool redraw) {
@@ -858,9 +1029,13 @@ void Display::wakeup(){
 void Display::_refreshWeatherUI() {
   if (!_weather) return;
 
-  _weather->lock(!config.store.showweather);
+  bool hideWeather = !config.store.showweather;
+  #if DSP_MODEL==DSP_ST7735
+    hideWeather = hideWeather || player.isRunning();
+  #endif
+  _weather->lock(hideWeather);
 
-  if (config.store.showweather) {
+  if (!hideWeather) {
     if (timekeeper.weatherBuf && timekeeper.weatherBuf[0] != '\0') {
       _weather->setText(timekeeper.weatherBuf);
     } else {
@@ -880,8 +1055,12 @@ void Display::_refreshWeatherUI() {
 
 void Display::_kickWeatherRefresh() {
   if (!_weather) return;
-  _weather->lock(!config.store.showweather);
-  if (config.store.showweather) {
+  bool hideWeather = !config.store.showweather;
+  #if DSP_MODEL==DSP_ST7735
+    hideWeather = hideWeather || player.isRunning();
+  #endif
+  _weather->lock(hideWeather);
+  if (!hideWeather) {
     _weather->setAlign(weatherConf.widget.align);
     _weather->setText(LANG::const_getWeather);
     timekeeper.forceWeather = true;
@@ -911,6 +1090,9 @@ void Display::_rebuildUI() {
   _title1    = new ScrollWidget();
   _plcurrent = new ScrollWidget();
   _title2    = nullptr;
+  _speechWidget = nullptr;
+  _blfadeWidget = nullptr;
+  _lstripWidget = nullptr;
   _buildPager();
 
   switch (_mode) {
@@ -943,6 +1125,10 @@ void Display::_endRebuild() {
   _locked = false;
 }
 
+void Display::setSpeechActive(bool v) { putRequest(STATUS_SPEECH, v ? 1 : 0); }
+void Display::setBlfadeActive(bool v) { putRequest(STATUS_BLFADE, v ? 1 : 0); }
+void Display::setLstripActive(bool v) { putRequest(STATUS_LSTRIP, v ? 1 : 0); }
+
 //============================================================================================================================
 #else // !DUMMYDISPLAY
 //============================================================================================================================
@@ -962,6 +1148,7 @@ void Display::_start(){
 
 void Display::putRequest(displayRequestType_e type, int payload){
   if(type==DSP_START) _start();
+
   #ifdef USE_NEXTION
     requestParams_t request;
     request.type = type;

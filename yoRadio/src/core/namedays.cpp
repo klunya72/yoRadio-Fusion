@@ -5,14 +5,16 @@
   #include "../../locale/namedays/namedays_HU.h"
 #elif NAMEDAYS_FILE == PL
   #include "../../locale/namedays/namedays_PL.h"
-//#elif NAMEDAYS_FILE == RU
-//  #include "../../locale/namedays/namedays_RU.h"
+#elif NAMEDAYS_FILE == CZ
+  #include "../../locale/namedays/namedays_CZ.h"
 #elif NAMEDAYS_FILE == GR
   #include "../../locale/namedays/namedays_GR.h"
 #elif NAMEDAYS_FILE == NL
   #include "../../locale/namedays/namedays_NL.h"
 #elif NAMEDAYS_FILE == UA
   #include "../../locale/namedays/namedays_UA.h"
+#elif NAMEDAYS_FILE == DE
+  #include "../../locale/namedays/namedays_DE.h"
 #else
   #error "Unsupported NAMEDAYS_FILE"
 #endif

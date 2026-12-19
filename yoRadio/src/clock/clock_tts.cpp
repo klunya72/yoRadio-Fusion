@@ -10,12 +10,15 @@ extern Player player;
 bool clock_tts_enabled            = false;
 int  clock_tts_interval           = 60;
 static int  clock_lastMinute      = -1;
+static time_t lastTtsEpoch = 0;
 
 static bool playerWasRunning      = false;
 static int  clock_tts_prev_volume = 0;
 
 static unsigned long ttsStepStart = 0;
 static char ttsBuffer[128];
+
+volatile bool g_ttsActive = false;
 
 TaskHandle_t clock_tts_task = nullptr;
 
@@ -63,16 +66,43 @@ bool doFadeUpStep() {
 }
 
 static inline void clock_tts_announcement(char* buf, size_t buflen, int hour, int min, const char* lang) {
+
   if (strncmp(lang, "en", 2) == 0)
     snprintf(buf, buflen, "The time is %d:%02d.", hour, min);
+
   else if (strncmp(lang, "de", 2) == 0)
     snprintf(buf, buflen, "Es ist %d:%02d Uhr.", hour, min);
+
   else if (strncmp(lang, "ru", 2) == 0)
     snprintf(buf, buflen, "Сейчас %d:%02d.", hour, min);
-  else if (strncmp(lang, "ro", 2) == 0)
-    snprintf(buf, buflen, "Este ora %d:%02d.", hour, min);
+
   else if (strncmp(lang, "hu", 2) == 0)
     snprintf(buf, buflen, "A pontos idő %d:%02d.", hour, min);
+
+  else if (strncmp(lang, "pl", 2) == 0)
+    snprintf(buf, buflen, "Jest godzina %d:%02d.", hour, min);
+
+  else if (strncmp(lang, "nl", 2) == 0)
+    snprintf(buf, buflen, "Het is %d:%02d uur.", hour, min);
+
+  else if (strncmp(lang, "gr", 2) == 0)
+    snprintf(buf, buflen, "Η ώρα είναι %d:%02d.", hour, min);
+
+  else if (strncmp(lang, "cz", 2) == 0)
+    snprintf(buf, buflen, "Je %d:%02d hodin.", hour, min);
+
+  else if (strncmp(lang, "sk", 2) == 0)
+    snprintf(buf, buflen, "Je %d:%02d hodín.", hour, min);
+
+  else if (strncmp(lang, "ua", 2) == 0)
+    snprintf(buf, buflen, "Зараз %d:%02d.", hour, min);
+
+  else if (strncmp(lang, "it", 2) == 0)
+    snprintf(buf, buflen, "Sono le %d:%02d.", hour, min);
+
+  else if (strncmp(lang, "ro", 2) == 0)
+    snprintf(buf, buflen, "Este ora %d:%02d.", hour, min);
+
   else
     snprintf(buf, buflen, "The time is %d:%02d.", hour, min);
 }
@@ -102,6 +132,12 @@ void clock_tts_task_func(void *param) {
   for (;;) {
 
     if (!clock_tts_enabled) {
+      vTaskDelay(pdMS_TO_TICKS(1000));
+      continue;
+    }
+
+    // === TTS only in WEB mode ===
+    if (config.getMode() != PM_WEB) {
       vTaskDelay(pdMS_TO_TICKS(1000));
       continue;
     }
@@ -147,9 +183,9 @@ void clock_tts_task_func(void *param) {
     }
 
     bool trigger =
-      (tm_info->tm_min % clock_tts_interval == 0) &&
-      (tm_info->tm_min != clock_lastMinute) &&
-      (tm_info->tm_sec == 0);
+     (tm_info->tm_min % clock_tts_interval == 0) &&
+     (tm_info->tm_min != clock_lastMinute) &&
+     (now - lastTtsEpoch >= 30);
 
     const bool allowDuring = config.store.ttsDuringPlayback;
 
@@ -160,7 +196,13 @@ void clock_tts_task_func(void *param) {
 
           playerWasRunning       = player.isRunning();
           clock_tts_prev_volume  = player.getVolume();
+          lastTtsEpoch = now;
           clock_lastMinute       = tm_info->tm_min;
+
+          if (!allowDuring && playerWasRunning) {
+              ttsState = TTS_IDLE;
+              break;
+          }
 
           if (allowDuring && playerWasRunning)
             doFadeDownStart();
@@ -190,8 +232,9 @@ void clock_tts_task_func(void *param) {
 
         if (millis() - ttsStepStart >= 150) {
 
+          g_ttsActive = true;
           player.lockOutput = true;
-
+          vTaskDelay(pdMS_TO_TICKS(120));
           clock_tts_announcement(ttsBuffer, sizeof(ttsBuffer),
                                  tm_info->tm_hour,
                                  tm_info->tm_min,
@@ -199,7 +242,7 @@ void clock_tts_task_func(void *param) {
           player.setVolume(clock_tts_prev_volume);
           player.connecttospeech(ttsBuffer, clock_tts_language);
           player.setOutputPins(true);  
-
+          vTaskDelay(pdMS_TO_TICKS(80));
           ttsState = TTS_PLAYING;
           ttsStepStart = millis();
         }
@@ -220,6 +263,7 @@ void clock_tts_task_func(void *param) {
           } else {
             player.lockOutput = false;
             player.setOutputPins(false);
+            g_ttsActive = false;
             ttsState = TTS_IDLE;
           }
 
@@ -242,6 +286,7 @@ void clock_tts_task_func(void *param) {
         }
 
         if (!streamRestart && !player.isRunning()) {
+          vTaskDelay(pdMS_TO_TICKS(250));   // watchdog / I2S safety
           player.lockOutput = false;
           player.sendCommand({PR_PLAY, config.lastStation()});
           streamRestart = true;
@@ -257,6 +302,7 @@ void clock_tts_task_func(void *param) {
         if (millis() - ttsStepStart > 12000) {
           player.lockOutput = false;
           player.setVolume(clock_tts_prev_volume);
+          g_ttsActive = false;
           fadeStart = false;
           streamRestart = false;
           ttsState = TTS_IDLE;

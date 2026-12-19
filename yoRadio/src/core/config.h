@@ -16,14 +16,29 @@
 #endif
 #define PLAYLIST_PATH     "/data/playlist.csv"
 #define SSIDS_PATH        "/data/wifi.csv"
+#define IR_CSV_PATH       "/data/ircodes.csv"
 #define TMP_PATH          "/data/tmpfile.txt"
 #define INDEX_PATH        "/data/index.dat"
 
 #define PLAYLIST_SD_PATH     "/data/playlistsd.csv"
 #define INDEX_SD_PATH        "/data/indexsd.dat"
+#ifdef USE_DLNA //DLNA mod
+  #define PLAYLIST_DLNA_PATH "/data/playlist_dlna.csv"  //DLNA mod
+  #define INDEX_DLNA_PATH    "/data/indexdlna.dat"     //DLNA mod
 
-#define REAL_PLAYL   config.getMode()==PM_WEB?PLAYLIST_PATH:PLAYLIST_SD_PATH
-#define REAL_INDEX   config.getMode()==PM_WEB?INDEX_PATH:INDEX_SD_PATH
+  #define REAL_PLAYL \
+   (config.getMode()==PM_SDCARD ? PLAYLIST_SD_PATH : \
+    config.store.playlistSource==PL_SRC_DLNA ? PLAYLIST_DLNA_PATH : \
+    PLAYLIST_PATH)
+
+  #define REAL_INDEX \
+   (config.getMode()==PM_SDCARD ? INDEX_SD_PATH : \
+    config.store.playlistSource==PL_SRC_DLNA ? INDEX_DLNA_PATH : \
+    INDEX_PATH)
+#else
+  #define REAL_PLAYL (config.getMode()==PM_WEB?PLAYLIST_PATH:PLAYLIST_SD_PATH)
+  #define REAL_INDEX (config.getMode()==PM_WEB?INDEX_PATH:INDEX_SD_PATH)
+#endif
 
 #define MAX_PLAY_MODE   1
 #define WEATHERKEY_LENGTH 58
@@ -33,9 +48,22 @@
   #define ESP_ARDUINO_3 1
 #endif
 
-#define CONFIG_VERSION  7
+#define CONFIG_VERSION  13
 
-enum playMode_e      : uint8_t  { PM_WEB=0, PM_SDCARD=1 };
+enum playMode_e : uint8_t {  //DLNA mod
+  PM_WEB    = 0,
+  PM_SDCARD = 1,
+};
+
+
+enum PlaylistSource : uint8_t {
+  PL_SRC_WEB  = 0,
+  PL_SRC_DLNA = 1
+};
+
+#if IR_PIN != 255
+extern QueueHandle_t irQueue;
+#endif
 
 void u8fix(char *src);
 
@@ -81,6 +109,7 @@ struct config_t
   int8_t    middle;
   int8_t    bass;
   uint16_t  lastStation;
+  uint16_t  lastDlnaStation;  //DLNA mod
   uint16_t  countStation;
   uint8_t   lastSSID;
   bool      audioinfo;
@@ -134,6 +163,17 @@ struct config_t
   uint8_t   showNameday;
   uint8_t   clockFontId;
   bool      stationLine;  // 0 = default, 1 = line
+  bool      shortWeather;  // 0 = default, 1 = short
+  uint8_t   monoTheme;   // 0 = normal, 1 = mono style
+  uint8_t   blDimEnable;
+  uint8_t   blDimLevel;  // Down level (min fényerő) százalékban
+  uint16_t  blDimInterval;  // Down interval (inaktivitás idő)
+  uint16_t  vuLabelBgColor;   // label háttér
+  uint16_t  vuLabelTextColor; // L/R betű
+  uint8_t   vuLabelHeightDef, vuLabelHeightStr, vuLabelHeightBbx, vuLabelHeightStd;   // label magasság
+  uint8_t   weatherIconSet;
+  uint8_t   playlistMode;
+  uint8_t   stallWatchdog;
   bool      fliptouch;
   bool      dbgtouch;
   bool      dspon;
@@ -145,6 +185,7 @@ struct config_t
   char      weatherlat[10];
   char      weatherlon[10];
   uint16_t  grndHeight;
+  uint16_t  pressureSlope_x1000;  // hPa/m * 1000  (pl. 120 = 0.120)
   char      weatherkey[WEATHERKEY_LENGTH];
   uint16_t  _reserved;
   uint16_t  lastSdStation;
@@ -175,24 +216,40 @@ struct config_t
   char      autoStartTime[8]; /* ----- Auto On-Off Timer --format: "HH:MM--- */
   char      autoStopTime[8];  /* ----- Auto On-Off Timer --format: "HH:MM--- */
   uint8_t   ttsEnabled;          // 0/1
-  uint8_t   ttsInterval;  // 15..120
+  uint8_t   ttsInterval;  // 15..240
   char      ttsDndStart[8]; 
   char      ttsDndStop[8]; 
   bool      ttsDuringPlayback;
   bool      clockFontMono;
+  uint8_t   metaStNameSkip;
+  uint8_t   directChannelChange;        // 0/1
+  uint8_t   stationsListReturnTime;     // 2..30 sec
+  uint8_t   hours12;        // 0/1
   uint16_t  abuff;
   bool      telnet;
   bool      watchdog;
   uint16_t  timeSyncInterval;
   uint16_t  timeSyncIntervalRTC;
   uint16_t  weatherSyncInterval;
+  uint8_t   playlistSource; 
+  uint8_t   lastPlayedSource;
+  // ledstrip plugin settings (2 reserved byte felhasználva + 2 új)
+  uint8_t   lsEnabled;       // 0=off, 1=on
+  uint8_t   lsSsEnabled;     // screensaver alatt is fusson: 0=off, 1=on
+  uint8_t   lsModel;         // 0=VU (default), további modellek később
+  uint8_t   lsBrightness;    // 0..100 (%)
 };
 
-#if IR_PIN!=255
-struct ircodes_t
-{
-  unsigned int ir_set; //must be 4224
-  uint64_t irVals[20][3];
+#if IR_PIN != 255
+struct IRCommand {
+    int irBtnId;
+    int irBankId;
+    bool hasBtnId;
+    bool hasBank;
+};
+
+struct ircodes_t {
+    uint64_t irVals[20][3];
 };
 #endif
 
@@ -236,9 +293,9 @@ class Config {
     config_t store;
     station_t station;
     theme_t   theme;
-#if IR_PIN!=255
-    int irindex;
-    uint8_t irchck;
+#if IR_PIN != 255
+    int       irBtnId;
+    uint8_t   irBankId;
     ircodes_t ircodes;
 #endif
     BitrateFormat configFmt = BF_UNKNOWN;
@@ -246,8 +303,9 @@ class Config {
     uint8_t ssidsCount;
     uint16_t sleepfor;
     uint32_t sdResumePos;
+    uint16_t stopedSdStationId = -1; // "módosítás" új változó a player.stop ad neki értéket.
     bool     emptyFS;
-    uint16_t vuThreshold;
+    uint16_t vuRefLevel;
     uint16_t screensaverTicks;
     uint16_t screensaverPlayingTicks;
     bool     isScreensaver;
@@ -261,6 +319,8 @@ class Config {
     //void save();
 #if IR_PIN!=255
     void saveIR();
+    bool exportIR();
+    bool importIR();
 #endif
     void init();
     void loadTheme();
@@ -289,21 +349,46 @@ class Config {
     void setBitrateFormat(BitrateFormat fmt) { configFmt = fmt; }
     void initPlaylist();
     void indexPlaylist();
+#ifdef USE_DLNA //DLNA mod
+    void indexDLNAPlaylist();
+    void initDLNAPlaylist();
+    bool resumeAfterModeChange;
+    bool isBooting;
+#endif
     void initSDPlaylist();
     void changeMode(int newmode=-1);
+    void toggleMode(); //DLNA mod
     uint16_t playlistLength();
     uint16_t lastStation(){
-      return getMode()==PM_WEB?store.lastStation:store.lastSdStation;
+#ifdef USE_SD
+      if (getMode() == PM_SDCARD) return store.lastSdStation;
+#endif
+#ifdef USE_DLNA
+      if (store.playlistSource == PL_SRC_DLNA) return store.lastDlnaStation;
+#endif
+      return store.lastStation;
     }
     void lastStation(uint16_t newstation){
-      if(getMode()==PM_WEB) saveValue(&store.lastStation, newstation);
-      else saveValue(&store.lastSdStation, newstation);
+#ifdef USE_SD
+      if (getMode() == PM_SDCARD) {
+        saveValue(&store.lastSdStation, newstation);
+        return;
+      }
+#endif
+#ifdef USE_DLNA
+      if (store.playlistSource == PL_SRC_DLNA) {
+        saveValue(&store.lastDlnaStation, newstation);
+        return;
+      }
+#endif
+      saveValue(&store.lastStation, newstation);
     }
     char * stationByNum(uint16_t num);
     void setTimezone(int8_t tzh, int8_t tzm);
     void setTimezoneOffset(uint16_t tzo);
     uint16_t getTimezoneOffset();
     void setBrightness(bool dosave=false);
+    void setBrightnessRaw(uint8_t percent);
     void setDspOn(bool dspon, bool saveval = true);
     void sleepForAfter(uint16_t sleepfor, uint16_t sleepafter=0);
     void bootInfo();
@@ -382,6 +467,7 @@ class Config {
 };
 
 extern Config config;
+
 #if DSP_HSPI || TS_HSPI || VS_HSPI
 extern SPIClass  SPI2;
 #endif

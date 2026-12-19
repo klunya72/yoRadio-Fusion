@@ -7,7 +7,7 @@
   #define DSP_NOT_FLIPPED
 
 #elif DSP_MODEL==DSP_ST7735    // https://k210.org/images/content/uploads/yoradio/ST7735.jpg
-  #define TIME_SIZE           35
+  #define TIME_SIZE           19
   #define PSFBUFFER
   #include "displayST7735.h"
 
@@ -26,13 +26,23 @@
   #define DSP_OLED
   #include "displayN5110.h"
 
-#elif DSP_MODEL==DSP_ST7789 || DSP_MODEL==DSP_ST7789_240 // https://k210.org/images/content/uploads/yoradio/ST7789.jpg
+#elif DSP_MODEL==DSP_ST7789_240 // https://k210.org/images/content/uploads/yoradio/ST7789.jpg
   #define TIME_SIZE           52
   #define PSFBUFFER
   #include "displayST7789.h"
 
-#elif DSP_MODEL==DSP_ST7789_76 || DSP_MODEL==DSP_ST7789_170 // https://k210.org/images/content/uploads/yoradio/ST7789_76.mp4
+#elif DSP_MODEL==DSP_ST7789 || DSP_MODEL==DSP_ST7789_76 || DSP_MODEL==DSP_ST7789_170 // https://k210.org/images/content/uploads/yoradio/ST7789_76.mp4
   #define TIME_SIZE           35
+  #define PSFBUFFER
+  #include "displayST7789.h"
+
+#elif DSP_MODEL==DSP_NV3007_142
+  #define TIME_SIZE           35
+  #define PSFBUFFER
+  #include "displayNV3007.h"
+
+#elif DSP_MODEL==DSP_ST7789_76 // https://k210.org/images/content/uploads/yoradio/ST7789_76.mp4
+  #define TIME_SIZE           19
   #define PSFBUFFER
   #include "displayST7789.h"
 
@@ -54,7 +64,7 @@
   #include "displaySSD1327.h"
 
 #elif DSP_MODEL==DSP_ILI9341         // https://k210.org/images/content/uploads/yoradio/ILI9341.jpg
-  #define TIME_SIZE           52
+  #define TIME_SIZE           35
   #define PSFBUFFER
   #include "displayILI9341.h"
 
@@ -77,7 +87,7 @@
   #include "displayILI9225.h"
 
 #elif DSP_MODEL==DSP_ST7796         // https://k210.org/images/content/uploads/yoradio/ST7796.jpg
-  #define TIME_SIZE           70
+  #define TIME_SIZE           52
   #define PSFBUFFER
   #include "displayST7796.h"
 
@@ -97,12 +107,12 @@
   #include "displayGC9A01_I80.h"
 
 #elif DSP_MODEL==DSP_NV3041A
-  #define TIME_SIZE          70
+  #define TIME_SIZE          52
   #define PSFBUFFER
   #include "displayNV3041A.h"
 
 #elif DSP_MODEL==DSP_ILI9488 || DSP_MODEL==DSP_ILI9486  // https://k210.org/images/content/uploads/yoradio/ILI9488.jpg
-  #define TIME_SIZE           70
+  #define TIME_SIZE           52
   #define PSFBUFFER
   #include "displayILI9488.h"
 

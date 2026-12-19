@@ -45,7 +45,7 @@ class VorbisDecoder : public Decoder {
     uint32_t              getAudioFileDuration() override;
     const char*           getStreamTitle() override;
     const char*           whoIsIt() override;
-    int32_t               decode(uint8_t* inbuf, int32_t* bytesLeft, int16_t* outbuf) override;
+    int32_t               decode(uint8_t* inbuf, int32_t* bytesLeft, int32_t* outbuf) override;
     void                  setRawBlockParams(uint8_t channels, uint32_t sampleRate, uint8_t BPS, uint32_t tsis, uint32_t AuDaLength) override;
     std::vector<uint32_t> getMetadataBlockPicture() override;
     const char*           arg1() override;
@@ -232,7 +232,7 @@ class VorbisDecoder : public Decoder {
         ps_ptr<uint16_t> q_val{};
     } codebook_t;
 
-   typedef struct _comment {
+    typedef struct _comment {
         uint32_t pointer{};
         uint32_t list_length{};
         bool     oob{}; // out of bounds (block overflow)
@@ -309,6 +309,7 @@ class VorbisDecoder : public Decoder {
     ps_ptr<vorbis_info_mapping>       m_map_param;
     ps_ptr<vorbis_info_mode_t>        m_mode_param;
     ps_ptr<vorbis_dsp_state>          m_dsp_state;
+    ps_ptr<int16_t>                   m_out16;
 
     std::vector<uint32_t> m_vorbisBlockPicItem;
 
